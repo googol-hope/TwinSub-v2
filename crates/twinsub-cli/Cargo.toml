@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 twinsub-core.workspace = true
+twinsub-render-client.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 rayon.workspace = true

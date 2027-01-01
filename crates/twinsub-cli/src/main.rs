@@ -9,9 +9,12 @@ use serde::Serialize;
 
 use twinsub_core::{
     ConvertOptions, Diagnostic, MergeRoleHint, OutputMode, PresetV2, TransformMode,
-    atomic_write_non_overwriting, convert_document, extract_from_event, extract_from_styles,
-    find_builtin_preset, merge_dual_files, parse_preset_json, parse_subtitle_file,
-    scan_subtitle_files,
+    atomic_write_non_overwriting, build_micro_ass_for_event, convert_document, extract_from_event,
+    extract_from_styles, find_builtin_preset, merge_dual_files, parse_preset_json,
+    parse_subtitle_file, scan_subtitle_files,
+};
+use twinsub_render_client::{
+    BackdropMode, RenderFrameRequest, RenderWorkerSupervisor, WorkerConfig, encode_rgba_to_png,
 };
 
 #[derive(Parser)]
@@ -53,6 +56,23 @@ impl From<ZhFirstArg> for MergeRoleHint {
             ZhFirstArg::Auto => MergeRoleHint::Auto,
             ZhFirstArg::A => MergeRoleHint::FirstIsChinese,
             ZhFirstArg::B => MergeRoleHint::SecondIsChinese,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BackdropArg {
+    Dark,
+    Light,
+    Transparent,
+}
+
+impl From<BackdropArg> for BackdropMode {
+    fn from(v: BackdropArg) -> Self {
+        match v {
+            BackdropArg::Dark => BackdropMode::Dark,
+            BackdropArg::Light => BackdropMode::Light,
+            BackdropArg::Transparent => BackdropMode::Transparent,
         }
     }
 }
@@ -126,7 +146,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Render a static preview PNG (requires libass render worker, delivered in M2).
+    /// Render a static preview PNG via the isolated libass render worker.
     Preview {
         input: PathBuf,
         #[arg(long)]
@@ -135,6 +155,18 @@ enum Commands {
         event: usize,
         #[arg(long)]
         out: PathBuf,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        #[arg(long, value_enum, default_value_t = BackdropArg::Dark)]
+        bg: BackdropArg,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        encoding: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -551,10 +583,86 @@ fn main() -> Result<()> {
             }
         }
 
-        Commands::Preview { .. } => {
-            bail!(
-                "Headless libass preview rendering (`twinsub-render-worker`) is scheduled for milestone M2."
-            );
+        Commands::Preview {
+            input,
+            preset,
+            event,
+            out,
+            width,
+            height,
+            bg,
+            force,
+            encoding,
+            json,
+        } => {
+            let (preset_v2, diags) = load_preset(&preset)?;
+            let doc = parse_subtitle_file(&input, encoding.as_deref())
+                .with_context(|| format!("Failed to parse '{}'", input.display()))?;
+            let ev = doc
+                .ass
+                .find_event(event)
+                .with_context(|| format!("Event #{event} not found in '{}'", input.display()))?;
+            let options = ConvertOptions {
+                mode: if force {
+                    TransformMode::Force
+                } else {
+                    TransformMode::Normal
+                },
+                ..Default::default()
+            };
+            let micro = build_micro_ass_for_event(&doc, event, &preset_v2, &options)
+                .with_context(|| format!("Failed building Micro-ASS for event #{event}"))?;
+            let target_w = width.unwrap_or(doc.ass.play_res.effective_x);
+            let target_h = height.unwrap_or(doc.ass.play_res.effective_y);
+            let timestamp_ms = (ev.time.start.to_ms() + ev.time.duration_cs() as u64 * 5) as i64;
+
+            let mut supervisor = RenderWorkerSupervisor::new(WorkerConfig::default())
+                .context("Failed to start isolated libass render worker")?;
+            let frame = supervisor
+                .render_frame(&RenderFrameRequest {
+                    width: target_w,
+                    height: target_h,
+                    timestamp_ms,
+                    ass_utf8: micro.ass_text.into_bytes(),
+                    refresh_fonts: false,
+                    crop_rect: None,
+                })
+                .context("Render worker failed rendering preview frame")?;
+            let png_bytes =
+                encode_rgba_to_png(&frame.rgba_premultiplied, frame.width, frame.height, bg.into())?;
+
+            let mut protected = HashSet::new();
+            protected.insert(input.clone());
+            let written = atomic_write_non_overwriting(&out, &png_bytes, &protected)?;
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "output": written.display().to_string(),
+                        "width": frame.width,
+                        "height": frame.height,
+                        "dirtyRect": frame.dirty_rect,
+                        "renderTimeUs": frame.render_time_us,
+                        "microAssBytes": micro.byte_len,
+                        "missingFonts": frame.missing_fonts,
+                        "warnings": frame.warnings,
+                        "diagnostics": diags,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Preview -> {} ({}x{}, {:.2}ms, Micro-ASS {} bytes)",
+                    written.display(),
+                    frame.width,
+                    frame.height,
+                    frame.render_time_us as f64 / 1000.0,
+                    micro.byte_len
+                );
+                if !frame.missing_fonts.is_empty() {
+                    println!("  Missing fonts: {}", frame.missing_fonts.join(", "));
+                }
+            }
         }
     }
 

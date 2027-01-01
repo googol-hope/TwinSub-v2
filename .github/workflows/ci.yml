@@ -12,7 +12,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
 
     steps:
       - name: Checkout repository
@@ -21,11 +27,52 @@ jobs:
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install native build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake pkg-config nasm libfontconfig1-dev
+          python -m pip install --upgrade meson
+
+      - name: Install native build tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja cmake pkg-config nasm
+          python -m pip install --upgrade meson
+
+      - name: Install native build tools (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install ninja pkgconfiglite nasm -y
+          python -m pip install --upgrade meson
+
+      - name: Cache static libass vendor prefix
+        id: cache-libass
+        uses: actions/cache@v4
+        with:
+          path: vendor/libass/${{ matrix.target }}
+          key: libass-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-${{ matrix.target }}
+
+      - name: Build static libass
+        if: steps.cache-libass.outputs.cache-hit != 'true'
+        run: python scripts/build-libass.py --target ${{ matrix.target }}
+
+      - name: Verify static libass SHA-256 manifest
+        run: python scripts/build-libass.py --target ${{ matrix.target }} --check-only
+
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests
+      - name: Build workspace (debug)
+        run: cargo build --workspace
+
+      - name: Run workspace tests (debug)
         run: cargo test --workspace -- --nocapture
 
-      - name: Build release binaries
+      - name: Build workspace (release)
         run: cargo build --workspace --release

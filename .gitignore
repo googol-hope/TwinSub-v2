@@ -1,5 +1,7 @@
 /target
 /testsubs/
+/.venv-build/
+/vendor/libass/
 *.tmp
 .DS_Store
 Thumbs.db

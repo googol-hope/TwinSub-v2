@@ -80,4 +80,27 @@ fn cli_inspect_convert_merge_extract_e2e() {
     let extracted: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&extracted_json).unwrap()).unwrap();
     assert_eq!(extracted["version"], 2);
+
+    // 5. preview via isolated libass render worker
+    let preview_png = dir.path().join("preview.png");
+    let out = Command::new(cli_bin())
+        .args([
+            "preview",
+            fixture.to_str().unwrap(),
+            "--preset",
+            flux_preset.to_str().unwrap(),
+            "--event",
+            "2",
+            "--out",
+            preview_png.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "preview failed: {}", String::from_utf8_lossy(&out.stderr));
+    let png_bytes = fs::read(&preview_png).unwrap();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "Output is not a valid PNG");
+    // IHDR width/height bytes at offsets 16..24 (big-endian u32)
+    let w = u32::from_be_bytes(png_bytes[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(png_bytes[20..24].try_into().unwrap());
+    assert_eq!((w, h), (1920, 1080));
 }

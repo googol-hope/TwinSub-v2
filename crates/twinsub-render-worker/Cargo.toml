@@ -1,0 +1,21 @@
+[package]
+name = "twinsub-render-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "twinsub-render-worker"
+path = "src/main.rs"
+
+[dependencies]
+twinsub-render-client.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[build-dependencies]
+cc.workspace = true
