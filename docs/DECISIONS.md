@@ -1,0 +1,53 @@
+# TwinSub v2 架构决策与踩坑记录（DECISIONS）
+
+本文件记录已拍板的核心架构决策（ADR）以及 M1–M3 实际踩平的跨平台/构建/领域坑，避免后续对话重复讨论或返工。
+
+---
+
+## 一、核心架构决策（ADR）
+
+### ADR-001：半透明背景框采用标准 ASS `BorderStyle=3`
+- **背景**：ASS 规范中 `BorderStyle` 不能通过行内标签切换，且 `BorderStyle=3` 会复用 `\3c`/`\3a`/`\bord` 作为背景框颜色、透明度与内边距。`BorderStyle=4` 仅为 libass 私有扩展，PotPlayer/VSFilter 不兼容。
+- **决策**：启用 `backgroundBox` 时使用标准 **`BorderStyle=3`**，将背景框颜色/不透明度/内边距映射至 `\3c`/`\3a`/`\bord`，`shadow` 作为框阴影，同时自动关闭文字描边。100% 兼容主流播放器（与 Apple / Netflix 磨砂框观感一致）。
+
+### ADR-002：普通模式粗斜体 Delta 合并语义
+- **背景**：v1 曾在每行开头输出预设 `\b1\i1` 后紧跟原样式默认 `\b0\i0`，导致预设粗斜体被静默覆写。
+- **决策**：
+  - 主对白 Style 自身携带的 `Bold=-1` **不**覆盖预设 `preset.bold`（避免切换细体预设看似失效）。
+  - 仅保留**行内显式局部强调 Delta**（`\b`/`\i`/`\r`/`\rStyle` 结束时回到预设基准值，而非硬写 `\b0\i0`）以及**独立斜体/旁白 Style**。
+  - 强制模式则剥离全部行内强调并严格统一为预设。
+
+### ADR-003：同文件双事件双语默认保持双事件结构
+- **决策**：`ConvertOptions.merge_dual_events` 默认为 `false`（分别应用 `TwinSub_ZH` / `TwinSub_EN` 样式，保持各自原时间轴 100% 零改动）；仅在用户显式勾选时合并为单条事件。
+
+### ADR-004：渲染隔离与 Cargo Workspace 分层
+- **决策**：
+  - `twinsub-render-client` 保持 **100% 纯 Rust（零 C/libass 依赖）**，供 `twinsub-cli` 与 `src-tauri` 共用。
+  - 仅 `twinsub-render-worker` 静态链接原生 `libass 0.17.5` 及其依赖链。
+  - `apps/desktop/src-tauri` 从根 `Cargo.toml` 中 `exclude` 并使用独立 `[workspace]`，确保无头 CLI/Core/Worker CI 无需安装 GTK/WebKitGTK。
+
+### ADR-005：Preset v1 兼容与 AppData UUID 预设存储
+- **决策**：
+  - `parse_preset_json` 自动识别 `version`/`Version`，精确兼容 v1 `FLUX.zh-en.json`（PascalCase 字段 + camelCase 别名）并产出迁移诊断。
+  - 桌面端个人预设内部文件名一律采用 **UUID**（`<uuid>.json`），用户显示名仅存 JSON 内部，杜绝特殊字符/路径穿越风险。
+
+### ADR-006：程序化电影场景底图
+- **决策**：内置 4 套观影底图（深夜暗场 / 雪地高亮 / 高对比纹理 / 纯黑影院）使用纯 Canvas 程序化绘制（零大体积静态图、任意 DPI 锐利），同时支持用户拖入任意真实电影截图作为底图。
+
+---
+
+## 二、已踩平的平台与 CI 坑（避坑速查）
+
+| 平台 / 模块 | 症状 | 根因 | 已落地的修复 |
+| --- | --- | --- | --- |
+| **Windows GNU (`rustc 1.101.0`)** | `dlltool.exe: CreateProcess` | rustup 自带 `self-contained` 不含 `as.exe` | 安装便携版 `WinLibs (POSIX, MSVCRT)`（含 `gcc`/`as`/`dlltool`/`cmake`/`ninja`/`pkgconf`/`nasm`） |
+| **Windows MSVC CI** | `libharfbuzz.a : fatal error LNK1143` | GitHub Runner 上误用 MinGW GCC 编译 C 依赖 | CI 加入 `ilammy/msvc-dev-cmd@v1`；`build-libass.py` 在 `is_msvc` 下强制 `CC=cl`/`CXX=cl`，并将 Meson 产出的 `lib*.a` 同步复制为 `*.lib` |
+| **Windows MSVC CI** | `freetype.lib` / `libpng16_static.lib` 找不到 zlib 符号 | CMake `zlib 1.4` 在 MSVC 下产出文件名是 **`libzs.lib`** | 在 `build-libass.py` 与 `twinsub-render-worker/build.rs` 中补充 `libzs` / `libzs.lib` 候选名 |
+| **Windows MSVC CI** | `ass_directwrite.c.obj` 缺 `__imp_GetDC` / `__imp_ReleaseDC` | DirectWrite 字体匹配调用了 Win32 `user32` | 在 `twinsub-render-worker/build.rs` 的 Windows 分支显式链接 `user32` |
+| **macOS CI (`aarch64`)** | `libfreetype.a` 缺 `_HVF_*` 符号 | FreeType `2.15.0` 默认开启 Apple `HVF` 框架 | 在 `build-libass.py` 的 FreeType Meson 参数中加入 `-Dhvf=disabled` |
+| **Linux CI (`ubuntu-latest`)** | `ERROR: Dependency "fontconfig" not found` | `PKG_CONFIG_LIBDIR` 覆盖了系统 `/usr/lib/.../pkgconfig` | 在 `build-libass.py` 的 Linux 分支仅前置追加 `PKG_CONFIG_PATH`，不覆盖 `PKG_CONFIG_LIBDIR` |
+| **Linux / macOS CI** | `Permission denied (os error 13)` when spawning worker | 新版 Cargo `target/debug/build/twinsub-render-worker/` 是同名目录，`cand.exists()` 误判为可执行文件 | `supervisor.rs` 的 `resolve_worker_binary` 改为严格使用 `cand.is_file()` |
+| **Windows GNU + Tauri 2** | `ld.exe: export ordinal too large: 101122` | `crate-type = ["lib", "cdylib", "staticlib"]` 触发 Debug 符号全量导出 DLL | 桌面端 `src-tauri/Cargo.toml` 精简为 `crate-type = ["lib"]` |
+| **Windows + Tauri 托管状态** | `State<'_, AppState>` 不满足 `Send` | `WindowsJobObject` 含裸 Win32 `HANDLE` | 在 `supervisor.rs` 为独占拥有的 `WindowsJobObject` 实现 `unsafe impl Send` |
+| **Rust Edition 2024** | `expected identifier, found reserved keyword gen` | `gen` 为 2024 Edition 保留字 | 变量/参数统一命名为 `generation` |
+| **公开仓库合规** | `testsubs/` 含商业影视字幕文件 | 本地真实样本误入 `git add -A` 暂存区 | `.gitignore` 严格忽略 `/testsubs/`，公开仓仅保留合成样本 `tests/fixtures/` |
