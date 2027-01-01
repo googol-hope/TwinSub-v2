@@ -68,14 +68,23 @@ def cmd_package_portable_zip(args: argparse.Namespace) -> int:
     readme_text = (
         "TwinSub v2 Portable Edition (Windows x64)\n"
         "==========================================\n\n"
-        "1. Keep TwinSub-v2.exe and twinsub-render-worker.exe in the same directory.\n"
+        "1. Keep all extracted files in the same directory (TwinSub-v2.exe, twinsub-render-worker.exe, and WebView2Loader.dll if present).\n"
         "2. Double-click TwinSub-v2.exe to launch (zero .NET / Python runtime required).\n"
         "3. twinsub.exe is the matching CLI tool sharing the exact same core engine.\n"
         "4. Open-source notices and full license texts are included in THIRD-PARTY-NOTICES.md and LICENSES/.\n"
     )
 
+    webview2_loader = args.webview2_loader
+    if webview2_loader is None:
+        sibling = args.desktop_exe.parent / "WebView2Loader.dll"
+        if sibling.is_file():
+            webview2_loader = sibling
+
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         zf.write(args.desktop_exe, f"{folder_prefix}/TwinSub-v2.exe")
+        if webview2_loader is not None:
+            zf.write(webview2_loader, f"{folder_prefix}/WebView2Loader.dll")
+            print(f"[ok] bundled WebView2Loader.dll from {webview2_loader}")
         zf.write(args.worker_exe, f"{folder_prefix}/twinsub-render-worker.exe")
         zf.write(args.cli_exe, f"{folder_prefix}/twinsub.exe")
         zf.write(ROOT / "LICENSE", f"{folder_prefix}/LICENSE")
@@ -118,6 +127,7 @@ def main() -> int:
     p_zip.add_argument("--desktop-exe", type=Path, required=True)
     p_zip.add_argument("--worker-exe", type=Path, required=True)
     p_zip.add_argument("--cli-exe", type=Path, required=True)
+    p_zip.add_argument("--webview2-loader", type=Path, default=None)
     p_zip.add_argument("--out", type=Path, required=True)
     p_zip.set_defaults(func=cmd_package_portable_zip)
 
