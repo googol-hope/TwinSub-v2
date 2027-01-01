@@ -102,3 +102,18 @@ jobs:
       - name: Type-check and build frontend
         working-directory: apps/desktop
         run: npm run build
+
+  license-compliance:
+    name: license-compliance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify licenses, SHA-256 notices, git safety, and crate isolation
+        run: python scripts/verify-licenses.py

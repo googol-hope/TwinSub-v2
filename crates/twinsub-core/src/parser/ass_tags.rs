@@ -218,8 +218,9 @@ fn parse_single_tag(raw: &str) -> AssTag {
     ];
 
     for &(prefix, canonical) in exact_prefixes {
-        if body_trimmed.len() >= prefix.len()
-            && body_trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        if body_trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
         {
             let rest = body_trimmed[prefix.len()..].trim();
             // Ensure `fr` doesn't capture something like `fra...` unless valid numeric arg.
@@ -384,6 +385,9 @@ fn parse_single_tag(raw: &str) -> AssTag {
 
     // Single-letter tags.
     let first = body_trimmed.as_bytes()[0];
+    if !first.is_ascii() {
+        return AssTag::Opaque(raw.to_string());
+    }
     let rest = body_trimmed[1..].trim();
     match first {
         b'b' | b'B' => {

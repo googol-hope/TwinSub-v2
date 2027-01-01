@@ -1,0 +1,26 @@
+{
+  "bundle": {
+    "active": true,
+    "externalBin": [
+      "binaries/twinsub-render-worker"
+    ],
+    "resources": {
+      "../../../LICENSE": "LICENSE",
+      "../../../docs/THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
+      "../../../LICENSES/*": "LICENSES/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "displayLanguageSelector": false
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    }
+  }
+}

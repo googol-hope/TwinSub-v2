@@ -1,0 +1,330 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label for manual dry-run artifacts (e.g. 0.1.0-rc1)"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  verify-licenses:
+    name: verify-licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run license & isolation compliance gate
+        run: python scripts/verify-licenses.py
+
+  build-windows:
+    name: Windows x64 (NSIS + Portable ZIP + CLI)
+    needs: verify-licenses
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install native build tools
+        run: |
+          choco install ninja pkgconfiglite nasm -y
+          python -m pip install --upgrade meson
+
+      - name: Cache static libass (Windows MSVC)
+        id: cache-libass
+        uses: actions/cache@v4
+        with:
+          path: vendor/libass/x86_64-pc-windows-msvc
+          key: libass-v4-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-x86_64-pc-windows-msvc
+
+      - name: Build static libass
+        if: steps.cache-libass.outputs.cache-hit != 'true'
+        run: python scripts/build-libass.py --target x86_64-pc-windows-msvc
+
+      - name: Verify static libass SHA-256 manifest
+        run: python scripts/build-libass.py --target x86_64-pc-windows-msvc --check-only
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release CLI and isolated render worker
+        run: cargo build --workspace --release --target x86_64-pc-windows-msvc
+
+      - name: Stage Tauri sidecar
+        run: |
+          python scripts/prepare-release-assets.py stage-sidecar `
+            --target x86_64-pc-windows-msvc `
+            --worker target/x86_64-pc-windows-msvc/release/twinsub-render-worker.exe
+
+      - name: Install frontend dependencies and build UI
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build NSIS installer via Tauri CLI
+        working-directory: apps/desktop
+        run: npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.release.conf.json
+
+      - name: Assemble Windows portable ZIP & verify compliance
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.version || '0.1.0' }}".TrimStart('v')
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          $portable = "dist-release/TwinSub-v2-$ver-windows-x64-portable.zip"
+          python scripts/prepare-release-assets.py package-portable-zip `
+            --desktop-exe apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/twinsub-desktop.exe `
+            --worker-exe target/x86_64-pc-windows-msvc/release/twinsub-render-worker.exe `
+            --cli-exe target/x86_64-pc-windows-msvc/release/twinsub.exe `
+            --out $portable
+          python scripts/verify-licenses.py --verify-bundle $portable
+          Copy-Item apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe dist-release/
+          Compress-Archive -Force -Path `
+            target/x86_64-pc-windows-msvc/release/twinsub.exe, `
+            target/x86_64-pc-windows-msvc/release/twinsub-render-worker.exe, `
+            LICENSE, `
+            docs/THIRD-PARTY-NOTICES.md, `
+            LICENSES `
+            -DestinationPath "dist-release/twinsub-cli-$ver-windows-x64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist-release/*
+
+  build-macos-universal:
+    name: macOS Universal (DMG + CLI)
+    needs: verify-licenses
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install native build tools
+        run: |
+          brew install ninja cmake pkg-config nasm
+          python -m pip install --upgrade meson
+
+      - name: Cache static libass (macOS arm64 + x86_64)
+        id: cache-libass
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/libass/aarch64-apple-darwin
+            vendor/libass/x86_64-apple-darwin
+          key: libass-v5-mac11-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-universal
+
+      - name: Build static libass (arm64 + x86_64)
+        if: steps.cache-libass.outputs.cache-hit != 'true'
+        run: |
+          python scripts/build-libass.py --target aarch64-apple-darwin
+          python scripts/build-libass.py --target x86_64-apple-darwin
+
+      - name: Verify static libass SHA-256 manifests
+        run: |
+          python scripts/build-libass.py --target aarch64-apple-darwin --check-only
+          python scripts/build-libass.py --target x86_64-apple-darwin --check-only
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release CLI and worker (arm64 + x86_64)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --workspace --release --target aarch64-apple-darwin
+          cargo build --workspace --release --target x86_64-apple-darwin
+
+      - name: Stage universal sidecar and build universal CLI tarball
+        run: |
+          VER="${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.version || '0.1.0' }}"
+          VER="${VER#v}"
+          python scripts/prepare-release-assets.py stage-sidecar \
+            --universal \
+            --arm64-worker target/aarch64-apple-darwin/release/twinsub-render-worker \
+            --x86_64-worker target/x86_64-apple-darwin/release/twinsub-render-worker
+          mkdir -p dist-release/cli-stage
+          lipo -create \
+            target/aarch64-apple-darwin/release/twinsub \
+            target/x86_64-apple-darwin/release/twinsub \
+            -output dist-release/cli-stage/twinsub
+          cp apps/desktop/src-tauri/binaries/twinsub-render-worker-universal-apple-darwin \
+            dist-release/cli-stage/twinsub-render-worker
+          chmod +x dist-release/cli-stage/twinsub dist-release/cli-stage/twinsub-render-worker
+          cp LICENSE docs/THIRD-PARTY-NOTICES.md dist-release/cli-stage/
+          cp -R LICENSES dist-release/cli-stage/LICENSES
+          tar -czf "dist-release/twinsub-cli-${VER}-macos-universal.tar.gz" -C dist-release/cli-stage .
+          rm -rf dist-release/cli-stage
+
+      - name: Install frontend dependencies and build UI
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Universal DMG via Tauri CLI
+        working-directory: apps/desktop
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: npx --yes @tauri-apps/cli@2 build --target universal-apple-darwin --bundles dmg --config src-tauri/tauri.release.conf.json
+
+      - name: Collect DMG artifact
+        run: cp apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg dist-release/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist-release/*
+
+  build-linux:
+    name: Linux x64 (AppImage + deb + CLI)
+    needs: verify-licenses
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install native & Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfontconfig1-dev \
+            ninja-build \
+            cmake \
+            pkg-config \
+            nasm
+          python -m pip install --upgrade meson
+
+      - name: Cache static libass (Linux x64)
+        id: cache-libass
+        uses: actions/cache@v4
+        with:
+          path: vendor/libass/x86_64-unknown-linux-gnu
+          key: libass-v4-u22-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-x86_64-unknown-linux-gnu
+
+      - name: Build static libass
+        if: steps.cache-libass.outputs.cache-hit != 'true'
+        run: python scripts/build-libass.py --target x86_64-unknown-linux-gnu
+
+      - name: Verify static libass SHA-256 manifest
+        run: python scripts/build-libass.py --target x86_64-unknown-linux-gnu --check-only
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release CLI and isolated render worker
+        run: cargo build --workspace --release --target x86_64-unknown-linux-gnu
+
+      - name: Stage Tauri sidecar
+        run: |
+          python scripts/prepare-release-assets.py stage-sidecar \
+            --target x86_64-unknown-linux-gnu \
+            --worker target/x86_64-unknown-linux-gnu/release/twinsub-render-worker
+
+      - name: Install frontend dependencies and build UI
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build AppImage and deb via Tauri CLI
+        working-directory: apps/desktop
+        run: npx --yes @tauri-apps/cli@2 build --target x86_64-unknown-linux-gnu --bundles appimage,deb --config src-tauri/tauri.release.conf.json
+
+      - name: Collect Linux artifacts & CLI tarball
+        run: |
+          VER="${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.version || '0.1.0' }}"
+          VER="${VER#v}"
+          mkdir -p dist-release/cli-stage
+          cp apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage dist-release/
+          cp apps/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb dist-release/
+          cp target/x86_64-unknown-linux-gnu/release/twinsub dist-release/cli-stage/
+          cp target/x86_64-unknown-linux-gnu/release/twinsub-render-worker dist-release/cli-stage/
+          cp LICENSE docs/THIRD-PARTY-NOTICES.md dist-release/cli-stage/
+          cp -R LICENSES dist-release/cli-stage/LICENSES
+          tar -czf "dist-release/twinsub-cli-${VER}-linux-x64.tar.gz" -C dist-release/cli-stage .
+          rm -rf dist-release/cli-stage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist-release/*
+
+  publish-release:
+    name: Checksums & Draft Release
+    needs: [verify-licenses, build-windows, build-macos-universal, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: python scripts/prepare-release-assets.py write-checksums --dir release-artifacts --out release-artifacts/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-artifacts/SHA256SUMS.txt
+
+      - name: Create Draft GitHub Release (on tag push)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: release-artifacts/*

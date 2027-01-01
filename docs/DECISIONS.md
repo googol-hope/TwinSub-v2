@@ -41,6 +41,9 @@
 ### ADR-008：懒加载 LRU 队列与流式有界并发批导出
 - **决策**：大目录扫描先以 Lazy 轻量占位入队（不全文常驻内存），预览时按需解析并缓存至上限 8 份磁盘文档的 LRU（Demo 与内存虚拟源永久 pin）。批导出采用 `min(4, num_cpus)` 有界线程池，逐文件 `load → convert → atomic_write_non_overwriting → drop(doc)`，配合原子取消令牌实现优雅停止（等待正在落盘的当前文件安全写完，零半成品零 `.tmp` 残留）。
 
+### ADR-009：`tauri.release.conf.json` 叠加配置与 macOS Universal 交叉静态构建
+- **决策**：平时开发/单测使用干净的 `tauri.conf.json`（不强制预置 sidecar 二进制）；发布打包时叠加 `tauri.release.conf.json` 声明 `externalBin`、`resources`（自动随包分发 `LICENSE`、`THIRD-PARTY-NOTICES.md`、`LICENSES/*`）、Windows NSIS 与 macOS `11.0+`。`scripts/build-libass.py` 支持在 Apple Silicon Runner 上通过 CMake `-DCMAKE_OSX_ARCHITECTURES` + 自动生成的 Meson cross-file 交叉编译 `x86_64-apple-darwin`，再用 `lipo` 合并通用 `twinsub-render-worker`。
+
 ---
 
 ## 二、已踩平的平台与 CI 坑（避坑速查）
@@ -59,3 +62,4 @@
 | **Rust Edition 2024** | `expected identifier, found reserved keyword gen` | `gen` 为 2024 Edition 保留字 | 变量/参数统一命名为 `generation` |
 | **公开仓库合规** | `testsubs/` 含商业影视字幕文件 | 本地真实样本误入 `git add -A` 暂存区 | `.gitignore` 严格忽略 `/testsubs/`，公开仓仅保留合成样本 `tests/fixtures/` |
 | **`matroska-demuxer` 版本差异** | `0.5.0` 的 `Frame` 无 `duration`、`ContentEncoding` 字段不同 | crates.io 最高 compatible 锁在了 `0.5.0` | 显式升级至 `matroska-demuxer = "0.9"`（含 `frame.duration: Option<u64>` 与 `ContentCompAlgo::{Zlib, Stripping}`），进度追踪改用 `Arc<AtomicU64>` 包装 `ProgressReader` |
+| **CJK 标签 UTF-8 切片 Panic（真实字幕回归发现）** | `testsubs/` 3/5 样本 `inspect` panic：`end byte index 4/5 is not a char boundary` | `ass_tags.rs:222` 对 `\fn微软雅黑` 等含多字节 CJK 的标签直接做 `&body_trimmed[..prefix.len()]`；`ass.rs` / `time.rs` 亦有同类裸切片 | 全部改为 `.get(..prefix.len()).is_some_and(...)` 并拦截非 ASCII 单字母标签首字节；补充合成回归测试并通过全部 5/5 真实样本 + 10 组像素逐字节一致校验 |

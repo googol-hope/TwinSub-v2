@@ -2,13 +2,13 @@
 
 > 本文件用于在多个会话间快速同步项目当前状态，每次里程碑完成后更新。
 
-- **当前阶段**：M1 / M2 / M3 / M4 已完成并全部通过本地自动化验收，准备提交推送并进入 **M5**
-- **最新基线提交**：`4b3f2f0`（M4 提交前）
-- **GitHub Actions CI**：**[Run #53142162319](https://github.com/googol-hope/TwinSub-v2/actions/runs/53142162319) — 4 / 4 ALL GREEN ✅**
+- **当前阶段**：M1 / M2 / M3 / M4 / M5 工程与本地验收全部完成 🎉
+- **最新基线提交**：`af43928`（M5 提交前）
+- **GitHub Actions CI**：**[Run #53145160826](https://github.com/googol-hope/TwinSub-v2/actions/runs/53145160826) — 4 / 4 ALL GREEN ✅**
   - `windows-latest`（`x86_64-pc-windows-msvc` + 静态 `libass 0.17.5` + DirectWrite + Debug/Tests/Release）：**SUCCESS**
-  - `macos-latest`（`aarch64-apple-darwin` + 静态 `libass 0.17.5` + CoreText + Debug/Tests/Release）：**SUCCESS**（1m07s）
-  - `ubuntu-latest`（`x86_64-unknown-linux-gnu` + 静态 `libass 0.17.5` + Fontconfig + Debug/Tests/Release）：**SUCCESS**（56s）
-  - `desktop-frontend`（`tsc --noEmit && vite build`）：**SUCCESS**（15s）
+  - `macos-latest`（`aarch64-apple-darwin` + 静态 `libass 0.17.5` + CoreText + Debug/Tests/Release）：**SUCCESS**
+  - `ubuntu-latest`（`x86_64-unknown-linux-gnu` + 静态 `libass 0.17.5` + Fontconfig + Debug/Tests/Release）：**SUCCESS**
+  - `desktop-frontend`（`tsc --noEmit && vite build`）：**SUCCESS**
 
 ---
 
@@ -48,7 +48,33 @@
 
 ---
 
-## 已完成里程碑（含 M4）
+## 已完成里程碑（M1 – M5 全部完成）
+
+### M5 · 多平台打包、许可合规检查与真实字幕回归 ✅
+- **开源许可与自动化合规闸门**：
+  - 根目录新增项目 `LICENSE`（MIT）与 `LICENSES/`（从 SHA-256 校验过的上游源码包原文提取全部 6 份许可：`libass-ISC.txt`、`harfbuzz-MIT.txt`、`freetype-FTL.txt`、`fribidi-LGPL-2.1.txt`、`libpng-LICENSE.txt`、`zlib-LICENSE.txt`）
+  - 同步更新 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) 并新增 [`scripts/verify-licenses.py`](../scripts/verify-licenses.py)（校验许可齐备、版本与 SHA-256 同步、`testsubs/` 未入库、隔离边界无越界及打包产物 `--verify-bundle`），已接入 `ci.yml` 与 `release.yml`
+- **跨平台打包与 Release 工作流**：
+  - [`apps/desktop/src-tauri/tauri.release.conf.json`](../apps/desktop/src-tauri/tauri.release.conf.json)：以叠加配置声明 sidecar（`externalBin`）、随包许可资源、Windows NSIS 中文/单用户安装与 macOS `11.0+`
+  - [`scripts/build-libass.py`](../scripts/build-libass.py)：扩展支持在 `arm64` macOS Runner 上交叉静态构建 `x86_64-apple-darwin`（`MACOSX_DEPLOYMENT_TARGET=11.0` + 自动生成 Meson cross-file）
+  - [`scripts/prepare-release-assets.py`](../scripts/prepare-release-assets.py)：sidecar 归位（含 macOS `lipo` Universal 合并）、Windows 绿色便携版 ZIP 组装与 `SHA256SUMS.txt` 生成
+  - [`.github/workflows/release.yml`](../.github/workflows/release.yml)：推送 `v*` Tag 或手动 `workflow_dispatch` 构建 Windows x64（NSIS + Portable ZIP + CLI）、macOS Universal（DMG + CLI）、Linux x64（AppImage + deb + CLI）与 `SHA256SUMS.txt`
+  - [`docs/RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md)：无开发环境干净机（100%/125%/150% DPI）与 Retina 实机验收清单
+- **本地 Windows 便携版实测产物**：
+  - `dist-release/TwinSub-v2-0.1.0-windows-x64-portable.zip`（**`10.61 MB`**，含桌面端 + `twinsub-render-worker.exe` + `twinsub.exe` CLI + `LICENSE` + `THIRD-PARTY-NOTICES.md` + `LICENSES/`），通过 `verify-licenses.py --verify-bundle` ✅
+- **真实影视字幕回归顺手修复重大 Bug**：
+  - `testsubs/` 全量回归抓出 `ass_tags.rs` 在解析含 CJK 字体名/样式名标签（如 `\fn微软雅黑`、`\r中文字幕`）时的 UTF-8 多字节切片 panic，以及 `ass.rs` / `time.rs` 同类隐患；已全部改为 `.get(..n)` 边界安全检查并补充合成回归测试（`twinsub-core` 现为 **14 / 14** 通过）
+- **本地 `testsubs/` 5 份真实商业字幕全量回归（严格脱敏统计，零台词泄露）**：
+
+| Sample | Format | PlayRes | Events | Transformed | Protected | Micro-ASS | Cold Preview | Warm Micro-ASS (FLUX / Box) | Pixel Parity | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sample-01 | ass | 384×288 | 395 | 394 | 0 | 711 B | 10.11 ms | 70 µs / 122 µs | EXACT | PASS |
+| sample-02 | ass | 384×288 | 373 | 373 | 0 | 844 B | 10.06 ms | 52 µs / 151 µs | EXACT | PASS |
+| sample-03 | ass | 640×360 | 771 | 681 | 90 | 3329 B | 5.11 ms | 79 µs / 188 µs | EXACT | PASS |
+| sample-04 | ass | 384×288 | 1138 | 1138 | 0 | 897 B | 10.34 ms | 107 µs / 230 µs | EXACT | PASS |
+| sample-05 | ass | 384×288 | 641 | 641 | 0 | 1003 B | 11.12 ms | 135 µs / 368 µs | EXACT | PASS |
+
+- **全量自动化测试汇总**：根 Workspace Release **23 / 23**（`core` 14 / `mkv` 1 / `render-client` 6 [`0.28 ms/帧`] / `cli` 2）+ 忽略项真实像素一致性 **1 / 1**（10 组全匹配）+ 桌面端 `src-tauri` **6 / 6** + 前端 `tsc --noEmit && vite build`（`104.10 kB gzip`，0 错误）
 
 ### M4 · 高级能力与批处理体验 ✅
 - **文件夹异步安全扫描 + 懒加载队列**：`parse_subtitle_file` 读前 `metadata().len()` 64 MiB 硬上限预检；`scan_subtitle_files_with_options` 支持后台取消、进度事件 (`twinsub://scan-progress`) 与可选扫描 `.mkv`；桌面端队列采用按需懒加载 + 有界 LRU 文档缓存（默认 8 份磁盘文档，Demo 与内存虚拟源永久 pin 不被淘汰）
@@ -60,10 +86,6 @@
 
 ---
 
-## 待开展里程碑
-
-### M5 · 多平台打包、实机验收与发布
-- [ ] GitHub Actions Release 工作流（Windows x64 NSIS + 便携版、macOS Universal DMG、Linux AppImage）
-- [ ] 随包分发 `THIRD-PARTY-NOTICES.md` 与 `LICENSES/` 合规检查
-- [ ] 干净无开发环境 Windows 10/11（100%/125%/150% DPI）与 macOS（Retina）实机验收
-- [ ] `testsubs/` 本地真实影视字幕全量回归测试（保持不入库）
+## 后续可选发布动作
+- [ ] 在干净无开发环境 Windows 10/11（100%/125%/150% DPI）与 macOS Retina 按 [`docs/RELEASE-CHECKLIST.md`](RELEASE-CHECKLIST.md) 完成最终人工签收
+- [ ] 在 GitHub Actions 手动触发 `release.yml`（或推送 `v0.1.0` Tag）产出三平台正式安装包（NSIS / Universal DMG / AppImage）与 `SHA256SUMS.txt`

@@ -9,7 +9,7 @@
 
 ## ✨ 核心特性
 
-- **真实 `libass 0.17.5` 排版 + 崩溃隔离渲染**：独立 `twinsub-render-worker` 子进程通过 IPC + 共享内存双缓冲传输 Premultiplied RGBA 脏矩形，1080p Micro-ASS 实测平均 **`0.30 ms/帧`**（Release）；即使异常字幕触发崩溃或超时，也能 `< 1s` 自动隔离重启且主界面零数据丢失。
+- **真实 `libass 0.17.5` 排版 + 崩溃隔离渲染**：独立 `twinsub-render-worker` 子进程通过 IPC + 共享内存双缓冲传输 Premultiplied RGBA 脏矩形，1080p Micro-ASS 实测平均 **`0.28 ms/帧`**（Release，真实字幕稳态 `0.05–0.37 ms/帧`）；即使异常字幕触发崩溃或超时，也能 `< 1s` 自动隔离重启且主界面零数据丢失。
 - **100% 无损保护**：`\t` 动画、`\k*` 卡拉 OK、`\p1+` 矢量绘图、矢量 `\clip`、`\pos`/`\move` 招牌、非空 `Effect`、`Comment:`、未选中 Style 与未知扩展标签一律逐字节透传。
 - **修复真实影视字幕痛点**：
   - 独立拆分文字 (`\1c`/`\1a`)、描边 (`\3c`/`\3a`)、阴影 (`\4c`/`\4a`) 颜色与不透明度，支持标准 `BorderStyle=3` 半透明深色背景框 + 100% 不透明白字；
@@ -23,11 +23,11 @@
 
 ## 📦 工程进度
 
-- [x] **M1**：`twinsub-core` 核心引擎 + `twinsub-cli`（13/13 自动化测试通过）
+- [x] **M1**：`twinsub-core` 核心引擎 + `twinsub-cli`（14/14 core + 2/2 CLI 测试通过）
 - [x] **M2**：`twinsub-render-client` + `twinsub-render-worker` 静态 `libass 0.17.5` 隔离渲染引擎 + `twinsub preview`（三平台 CI 全绿）
 - [x] **M3**：`apps/desktop` Tauri 2 三栏桌面工作台与 60fps 实时预览舞台
-- [ ] **M4**：文件夹异步扫描、纯 Rust MKV 内封字幕抽取、参考 ASS 可视化吸取弹窗、流式并发批导出
-- [ ] **M5**：多平台安装包（Windows NSIS/便携版、macOS Universal DMG、Linux AppImage）与实机验收
+- [x] **M4**：文件夹异步安全扫描与懒加载 LRU 队列、纯 Rust MKV 内封字幕抽取 (`twinsub-mkv`)、参考 ASS 可视化吸取弹窗、双文件合轨向导、流式有界并发批导出
+- [x] **M5**：多平台 Release 打包工作流（Windows NSIS/10.6 MB 便携版 ZIP、macOS Universal DMG、Linux AppImage/deb）、`LICENSES/` 自动化合规闸门与 5 份本地真实商业字幕全量回归（10 组像素逐字节一致）
 
 详细进度见 [`docs/STATUS.md`](docs/STATUS.md)，架构决策与踩坑记录见 [`docs/DECISIONS.md`](docs/DECISIONS.md)。
 
@@ -50,6 +50,10 @@ twinsub extract ref.ass --zh-style Default --en-style EN --out my-style.json
 
 # 无头 libass 渲染单帧预览图
 twinsub preview input.ass --preset netflix-cinema --event 2 --out preview.png --bg dark
+
+# 纯 Rust 探测与抽取 MKV 内封字幕轨（零 FFmpeg 依赖）
+twinsub mkv tracks movie.mkv --json
+twinsub mkv extract movie.mkv --track 1 --preset netflix-cinema --out-dir ./styled
 ```
 
 ## 🛠️ 本地构建
@@ -79,3 +83,5 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 - 项目进度：[`docs/STATUS.md`](docs/STATUS.md)
 - 架构决策与踩坑录：[`docs/DECISIONS.md`](docs/DECISIONS.md)
 - 第三方原生库许可说明（含 LGPL-2.1 `FriBidi` 合规说明）：[`docs/THIRD-PARTY-NOTICES.md`](docs/THIRD-PARTY-NOTICES.md)
+- 发布前实机验收清单：[`docs/RELEASE-CHECKLIST.md`](docs/RELEASE-CHECKLIST.md)
+- 本项目许可协议：[`LICENSE`](LICENSE)（MIT）及上游原生库全文 [`LICENSES/`](LICENSES/)

@@ -124,7 +124,7 @@ fn parse_fraction_to_cs(frac: &str) -> Option<u32> {
             Some(((ms + 5) / 10) as u32)
         }
         _ => {
-            let first3 = &frac[..3];
+            let first3 = frac.get(..3)?;
             let ms = first3.parse::<u64>().ok()?;
             Some(((ms + 5) / 10) as u32)
         }
@@ -169,7 +169,7 @@ pub fn parse_srt_time_ms(input: &str) -> Option<u64> {
             1 => frac.parse::<u64>().ok()? * 100,
             2 => frac.parse::<u64>().ok()? * 10,
             3 => frac.parse::<u64>().ok()?,
-            _ => frac[..3].parse::<u64>().ok()?,
+            _ => frac.get(..3)?.parse::<u64>().ok()?,
         }
     };
 

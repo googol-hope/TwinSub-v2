@@ -711,3 +711,30 @@ fn file_size_precheck_and_cancellable_mkv_scan() {
     assert!(res_cancelled.cancelled);
     assert!(res_cancelled.files.is_empty());
 }
+
+#[test]
+fn cjk_override_tags_and_preamble_never_panic_on_utf8_boundaries() {
+    let ass = "\
+中文注释行不应引发切片越界
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: 中文字幕,微软雅黑,50,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,60,60,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:04.00,中文字幕,,0,0,0,,{\\fn微软雅黑}第一行\\N{\\fn文泉驿微米黑}Second line
+Dialogue: 0,0:00:05.00,0:00:08.00,中文字幕,,0,0,0,,{\\r中文字幕}重置测试\\NReset test
+Dialogue: 0,0:00:09.00,0:00:12.00,中文字幕,,0,0,0,,{\\特效}保护测试\\NProtected test
+";
+    let doc = parse_subtitle_bytes(ass.as_bytes(), Some(Path::new("cjk_tags.ass")), None).unwrap();
+    assert_eq!(doc.ass.events.len(), 3);
+    let preset = builtin_presets().into_iter().next().unwrap();
+    let res = convert_document(&doc, &preset, &ConvertOptions::default());
+    assert!(res.ass_text.contains("第一行"));
+    assert!(res.ass_text.contains("{\\特效}保护测试"));
+}

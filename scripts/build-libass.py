@@ -353,6 +353,15 @@ def build_all(target: str, force: bool) -> None:
     is_macos = "apple-darwin" in target
     is_linux = "linux" in target
 
+    host_mach = platform.machine().lower()
+    want_x86_64 = target.startswith("x86_64")
+    want_arm64 = target.startswith("aarch64")
+    osx_arch = "x86_64" if want_x86_64 else "arm64"
+    is_macos_cross = is_macos and (
+        (want_x86_64 and host_mach in ("arm64", "aarch64"))
+        or (want_arm64 and host_mach in ("x86_64", "amd64"))
+    )
+
     meson = find_meson()
     pkg_config = find_pkg_config()
     cmake = shutil.which("cmake")
@@ -389,9 +398,46 @@ def build_all(target: str, force: bool) -> None:
     elif is_windows:
         env.setdefault("CFLAGS", "-O2")
         env.setdefault("CXXFLAGS", "-O2")
+    elif is_macos:
+        env["MACOSX_DEPLOYMENT_TARGET"] = "11.0"
+
+    meson_extra: List[str] = []
+    if is_macos_cross:
+        cpu_family = "x86_64" if want_x86_64 else "aarch64"
+        cross_file = bld_root / f"cross-{target}.ini"
+        cross_text = (
+            "[binaries]\n"
+            "c = 'clang'\n"
+            "cpp = 'clang++'\n"
+            "ar = 'ar'\n"
+            "strip = 'strip'\n"
+            f"pkgconfig = '{pkg_config}'\n\n"
+            "[built-in options]\n"
+            f"c_args = ['-arch', '{osx_arch}', '-mmacosx-version-min=11.0']\n"
+            f"cpp_args = ['-arch', '{osx_arch}', '-mmacosx-version-min=11.0']\n"
+            f"c_link_args = ['-arch', '{osx_arch}', '-mmacosx-version-min=11.0']\n"
+            f"cpp_link_args = ['-arch', '{osx_arch}', '-mmacosx-version-min=11.0']\n\n"
+            "[host_machine]\n"
+            "system = 'darwin'\n"
+            f"cpu_family = '{cpu_family}'\n"
+            f"cpu = '{osx_arch}'\n"
+            "endian = 'little'\n"
+        )
+        cross_file.write_text(cross_text, encoding="utf-8")
+        meson_extra = ["--cross-file", str(cross_file)]
+        print(f"[info] macOS cross-compile enabled ({host_mach} -> {osx_arch}) via {cross_file}")
+
+    cmake_macos_args = (
+        [
+            "-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0",
+            f"-DCMAKE_OSX_ARCHITECTURES={osx_arch}",
+        ]
+        if is_macos
+        else []
+    )
 
     prefix_posix = to_posix(prefix)
-    has_nasm = shutil.which("nasm") is not None and "x86_64" in target
+    has_nasm = shutil.which("nasm") is not None and "x86_64" in target and not is_macos_cross
 
     for pkg in PACKAGES:
         name = pkg["name"]
@@ -420,6 +466,7 @@ def build_all(target: str, force: bool) -> None:
                     "-DZLIB_BUILD_SHARED=OFF",
                     "-DZLIB_BUILD_STATIC=ON",
                     "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+                    *cmake_macos_args,
                 ],
                 env=env,
             )
@@ -451,6 +498,7 @@ def build_all(target: str, force: bool) -> None:
                     f"-DZLIB_INCLUDE_DIR={prefix_posix}/include",
                     f"-DZLIB_LIBRARY={z_lib_path}",
                     "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+                    *cmake_macos_args,
                 ],
                 env=env,
             )
@@ -472,6 +520,7 @@ def build_all(target: str, force: bool) -> None:
                     "-Ddocs=false",
                     "-Dbin=false",
                     "-Dtests=false",
+                    *meson_extra,
                 ],
                 env=env,
             )
@@ -496,6 +545,7 @@ def build_all(target: str, force: bool) -> None:
                     "-Dharfbuzz=disabled",
                     "-Dhvf=disabled",
                     "-Dtests=disabled",
+                    *meson_extra,
                 ],
                 env=env,
             )
@@ -523,6 +573,7 @@ def build_all(target: str, force: bool) -> None:
                     "-Ddocs=disabled",
                     "-Dutilities=disabled",
                     "-Dbenchmark=disabled",
+                    *meson_extra,
                 ],
                 env=env,
             )
@@ -545,6 +596,7 @@ def build_all(target: str, force: bool) -> None:
                 "-Dfuzz=disabled",
                 "-Dlibunibreak=disabled",
                 f"-Dasm={'enabled' if has_nasm else 'disabled'}",
+                *meson_extra,
             ]
             if is_windows:
                 args += ["-Ddirectwrite=enabled", "-Dfontconfig=disabled", "-Dcoretext=disabled"]

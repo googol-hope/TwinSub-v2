@@ -328,3 +328,118 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Missing font test
     sup.refresh_font_index();
     assert!(!sup.font_index().list_families().is_empty());
 }
+
+#[test]
+#[ignore = "Requires local copyrighted testsubs/ directory (never committed to repo)"]
+fn local_testsubs_micro_ass_vs_full_ass_pixel_exact_parity() {
+    use twinsub_core::model::ir::BilingualTopology;
+    use twinsub_core::parse_preset_json;
+
+    let testsubs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testsubs");
+    if !testsubs_dir.is_dir() {
+        return;
+    }
+    let mut files: Vec<_> = fs::read_dir(&testsubs_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+        })
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "No .ass files found in testsubs/");
+
+    let flux_raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../FLUX.zh-en.json"),
+    )
+    .unwrap();
+    let (flux_preset, _) = parse_preset_json(&flux_raw).unwrap();
+    let apple_preset = builtin_presets()
+        .into_iter()
+        .find(|p| p.id == "apple-frosted-box")
+        .unwrap();
+
+    let mut sup = RenderWorkerSupervisor::new(WorkerConfig::default()).unwrap();
+
+    for (idx, path) in files.iter().enumerate() {
+        let raw = fs::read(path).unwrap();
+        let doc = parse_subtitle_bytes(&raw, Some(path), None).unwrap();
+        let width = doc.ass.play_res.effective_x;
+        let height = doc.ass.play_res.effective_y;
+
+        let ev_idx = doc
+            .event_topologies
+            .iter()
+            .position(|t| matches!(t, BilingualTopology::SingleEventMultiLine { .. }))
+            .unwrap_or(0);
+        let ev = &doc.ass.events[ev_idx];
+        let ts_ms = (ev.time.start.to_ms() + ev.time.duration_cs() as u64 * 5) as i64;
+
+        for (preset_label, preset) in [("flux-v1", &flux_preset), ("apple-box", &apple_preset)] {
+            let full = convert_document(&doc, preset, &ConvertOptions::default());
+            let micro =
+                build_micro_ass_for_event(&doc, ev.id, preset, &ConvertOptions::default()).unwrap();
+
+            let f_full = sup
+                .render_frame(&RenderFrameRequest {
+                    width,
+                    height,
+                    timestamp_ms: ts_ms,
+                    ass_utf8: full.ass_text.into_bytes(),
+                    refresh_fonts: false,
+                    crop_rect: None,
+                })
+                .unwrap();
+
+            let f_micro = sup
+                .render_frame(&RenderFrameRequest {
+                    width,
+                    height,
+                    timestamp_ms: ts_ms,
+                    ass_utf8: micro.ass_text.clone().into_bytes(),
+                    refresh_fonts: false,
+                    crop_rect: None,
+                })
+                .unwrap();
+
+            assert_eq!(
+                f_full.dirty_rect, f_micro.dirty_rect,
+                "sample-{:02} ({preset_label}) dirty rect mismatch",
+                idx + 1
+            );
+            assert_eq!(
+                f_full.rgba_premultiplied, f_micro.rgba_premultiplied,
+                "sample-{:02} ({preset_label}) pixel mismatch",
+                idx + 1
+            );
+
+            // Measure warm steady-state Micro-ASS render time (avoiding cold font init spike).
+            let f_warm = sup
+                .render_frame(&RenderFrameRequest {
+                    width,
+                    height,
+                    timestamp_ms: ts_ms + 10,
+                    ass_utf8: micro.ass_text.into_bytes(),
+                    refresh_fonts: false,
+                    crop_rect: None,
+                })
+                .unwrap();
+            #[cfg(not(debug_assertions))]
+            assert!(
+                f_warm.render_time_us < 5_000,
+                "sample-{:02} ({preset_label}) warm Micro-ASS render exceeded 5ms: {} us",
+                idx + 1,
+                f_warm.render_time_us
+            );
+            println!(
+                "sample-{:02} ({preset_label}, {width}x{height}): EXACT PIXEL PARITY | micro_warm={} us | full={} us",
+                idx + 1,
+                f_warm.render_time_us,
+                f_full.render_time_us
+            );
+        }
+    }
+}
