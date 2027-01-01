@@ -2,8 +2,8 @@
 
 > 本文件用于在多个会话间快速同步项目当前状态，每次里程碑完成后更新。
 
-- **当前阶段**：M1 / M2 / M3 已完成并全部通过自动化验收，准备进入 **M4**
-- **最新基线提交**：`ad80787`（文档更新前）
+- **当前阶段**：M1 / M2 / M3 / M4 已完成并全部通过本地自动化验收，准备提交推送并进入 **M5**
+- **最新基线提交**：`4b3f2f0`（M4 提交前）
 - **GitHub Actions CI**：**[Run #53142162319](https://github.com/googol-hope/TwinSub-v2/actions/runs/53142162319) — 4 / 4 ALL GREEN ✅**
   - `windows-latest`（`x86_64-pc-windows-msvc` + 静态 `libass 0.17.5` + DirectWrite + Debug/Tests/Release）：**SUCCESS**
   - `macos-latest`（`aarch64-apple-darwin` + 静态 `libass 0.17.5` + CoreText + Debug/Tests/Release）：**SUCCESS**（1m07s）
@@ -48,14 +48,19 @@
 
 ---
 
-## 待开展里程碑
+## 已完成里程碑（含 M4）
 
-### M4 · 高级能力与批处理体验
-- [ ] 文件夹异步安全扫描与懒加载队列（避免大目录全文常驻内存）
-- [ ] 纯 Rust MKV 内封字幕轨探测与抽取（新增 `crates/twinsub-mkv`）
-- [ ] 参考 ASS 可视化吸取弹窗（按双语条目加权主入口 / 双 Style 入口 + 限制诊断展示）
-- [ ] 双文件合轨向导 UI（配对预览、1-to-N 与孤立条目提示）
-- [ ] 流式有界并发批导出进度条、优雅停止按钮与导出报告面板
+### M4 · 高级能力与批处理体验 ✅
+- **文件夹异步安全扫描 + 懒加载队列**：`parse_subtitle_file` 读前 `metadata().len()` 64 MiB 硬上限预检；`scan_subtitle_files_with_options` 支持后台取消、进度事件 (`twinsub://scan-progress`) 与可选扫描 `.mkv`；桌面端队列采用按需懒加载 + 有界 LRU 文档缓存（默认 8 份磁盘文档，Demo 与内存虚拟源永久 pin 不被淘汰）
+- **纯 Rust MKV 内封字幕抽取 (`crates/twinsub-mkv`)**：基于 `matroska-demuxer 0.9` + `flate2`（纯 Rust `miniz_oxide` 后端，零 FFmpeg / 零 C 依赖），毫秒级轨道探测（不扫描 Cluster）、单遍多轨流式抽取、支持 `S_TEXT/ASS` / `S_TEXT/SSA`（按 `ReadOrder` 重排并结合 `TimestampScale` 精确还原时间轴）/ `S_TEXT/UTF8` / `S_TEXT/WEBVTT`、支持 `zlib`（含 4 MiB 单包防炸弹上限）与 `Header Stripping` 解码、图形轨（PGS/VobSub）友好灰显说明；CLI 新增 `twinsub mkv tracks` / `twinsub mkv extract`；桌面端新增 `MkvTrackModal`（恰好勾选 2 轨时支持一键进入双文件合轨）
+- **参考 ASS 可视化吸取弹窗 (`ReferenceExtractModal`)**：复用 `extract_from_event`（加权主入口）与 `extract_from_styles`（辅助入口），支持实时视觉预览、参考画布展示、透明列出 `ReferenceExtractionLimitation` 限制诊断，并支持一键应用或保存为个人预设
+- **双文件合轨向导 (`DualMergeModal`)**：复用 `merge_dual_files`（150ms 容差 / ≥60% 重叠率、1-to-N 保持原轴、孤立条目告警），支持一键互换中/英角色、配对抽样预览、同时拖入 2 份字幕时弹出快捷合轨提示条
+- **流式有界并发批导出 (`BatchExportModal` + `batch_export.rs`)**：`min(4, num_cpus)` 有界工作池，逐文件 `load → convert → atomic_write_non_overwriting → drop(doc)`，自动排除演示字幕，支持原目录/指定目录（保留相对子目录结构）、实时进度条、优雅停止（等待当前原子写入安全完成，零 `.tmp` 残留）与可筛选诊断报告面板
+- **验收**：根 Workspace Release **22 / 22 通过**（`core` 13 / `mkv` 1 / `render-client` 6 [`0.27 ms/帧`] / `cli` 2），桌面端 `src-tauri` **6 / 6 通过**，前端 `tsc --noEmit && vite build`（**104.10 KB gzip**，0 错误）
+
+---
+
+## 待开展里程碑
 
 ### M5 · 多平台打包、实机验收与发布
 - [ ] GitHub Actions Release 工作流（Windows x64 NSIS + 便携版、macOS Universal DMG、Linux AppImage）

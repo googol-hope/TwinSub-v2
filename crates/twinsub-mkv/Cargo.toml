@@ -1,0 +1,15 @@
+[package]
+name = "twinsub-mkv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+matroska-demuxer.workspace = true
+flate2.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+twinsub-core.workspace = true

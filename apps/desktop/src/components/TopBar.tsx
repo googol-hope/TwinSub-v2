@@ -1,6 +1,7 @@
 import {
   Download,
   FolderOpen,
+  Layers,
   Moon,
   Redo2,
   Sparkles,
@@ -20,6 +21,8 @@ interface TopBarProps {
   onRedo: () => void;
   onOpenFiles: () => void;
   onExport: () => void;
+  onOpenBatchExport: () => void;
+  exportableCount: number;
   exportDisabled: boolean;
   exporting: boolean;
   isDemo: boolean;
@@ -36,6 +39,8 @@ export function TopBar({
   onRedo,
   onOpenFiles,
   onExport,
+  onOpenBatchExport,
+  exportableCount,
   exportDisabled,
   exporting,
   isDemo,
@@ -153,6 +158,22 @@ export function TopBar({
         >
           {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
         </button>
+
+        {exportableCount >= 2 && (
+          <button
+            onClick={onOpenBatchExport}
+            title="流式并发批量导出队列中全部真实字幕"
+            className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition hover:border-amber-400/50 cursor-pointer"
+            style={{
+              backgroundColor: 'var(--bg-panel-elevated)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <Layers className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+            批量 ({exportableCount})
+          </button>
+        )}
 
         <button
           onClick={onExport}

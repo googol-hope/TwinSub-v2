@@ -101,6 +101,10 @@ export interface FileSummaryDto {
   fileName: string;
   path: string | null;
   isDemo: boolean;
+  loaded: boolean;
+  fileSizeBytes: number;
+  loadError: string | null;
+  originLabel: string | null;
   sourceFormat: 'ass' | 'ssa' | 'srt' | 'web_vtt';
   encodingDetected: string;
   encodingOverride: string | null;
@@ -111,6 +115,7 @@ export interface FileSummaryDto {
   styleRecommendations: StyleRecommendation[];
   selectedStyles: string[];
   mode: TransformMode;
+  mergeDualEvents: boolean;
   events: EventSummaryDto[];
   diagnostics: Diagnostic[];
 }
@@ -132,6 +137,197 @@ export interface InitWorkspaceResponse {
 export interface OpenFilesResponse {
   added: FileSummaryDto[];
   errors: string[];
+}
+
+export interface ClassifiedPathsDto {
+  subtitleFiles: string[];
+  folders: string[];
+  mkvFiles: string[];
+}
+
+export interface ScanProgressEvent {
+  scannedDirs: number;
+  foundFiles: number;
+  skippedEntries: number;
+}
+
+export interface ScanFolderResponse {
+  added: FileSummaryDto[];
+  mkvFiles: string[];
+  diagnostics: Diagnostic[];
+  cancelled: boolean;
+}
+
+export type MkvSubtitleCodec =
+  | 'ass'
+  | 'ssa'
+  | 'srt'
+  | 'web_vtt'
+  | 'bitmap_unsupported'
+  | 'other_unsupported';
+
+export interface MkvSubtitleTrackInfo {
+  trackNumber: number;
+  codecId: string;
+  codec: MkvSubtitleCodec;
+  supported: boolean;
+  unsupportedReason: string | null;
+  language: string | null;
+  name: string | null;
+  isDefault: boolean;
+  isForced: boolean;
+}
+
+export interface MkvProbeResult {
+  fileName: string;
+  fileSizeBytes: number;
+  durationMs: number | null;
+  tracks: MkvSubtitleTrackInfo[];
+}
+
+export interface MkvExtractProgressEvent {
+  bytesRead: number;
+  totalBytes: number;
+  cuesExtracted: number;
+}
+
+export interface ExtractMkvResponse {
+  added: FileSummaryDto[];
+  errors: string[];
+}
+
+export interface ReferenceStyleInfoDto {
+  name: string;
+  fontname: string;
+  fontsize: number;
+  primaryColor: string;
+  primaryOpacity: number;
+  outlineColor: string;
+  borderStyle: number;
+  bold: boolean;
+  italic: boolean;
+}
+
+export interface ReferenceEventCandidateDto {
+  id: number;
+  styleName: string;
+  startStr: string;
+  endStr: string;
+  visibleText: string;
+  isBilingual: boolean;
+  isProtected: boolean;
+}
+
+export interface ReferenceAssInspectDto {
+  sourceLabel: string;
+  playRes: PlayResInfo;
+  styles: ReferenceStyleInfoDto[];
+  events: ReferenceEventCandidateDto[];
+  diagnostics: Diagnostic[];
+}
+
+export type ReferenceExtractMode =
+  | { mode: 'event'; eventId: number }
+  | { mode: 'styles'; zhStyle: string; enStyle: string };
+
+export interface ReferenceExtractRequest {
+  path: string | null;
+  fileId: string | null;
+  encoding: string | null;
+  nameOverride: string | null;
+  target: ReferenceExtractMode;
+}
+
+export interface ReferenceExtractionResult {
+  preset: PresetV2;
+  diagnostics: Diagnostic[];
+}
+
+export type MergeSourceSpec =
+  | { kind: 'path'; path: string; encoding: string | null }
+  | { kind: 'workspace_file'; fileId: string };
+
+export type MergeRoleHint = 'auto' | 'first_is_chinese' | 'second_is_chinese';
+
+export interface DualMergeRequest {
+  sourceA: MergeSourceSpec;
+  sourceB: MergeSourceSpec;
+  roleHint: MergeRoleHint;
+}
+
+export interface DualMergeCommitRequest extends DualMergeRequest {
+  mergeDualEvents: boolean;
+  outputName: string | null;
+}
+
+export interface MergePairSampleDto {
+  startStr: string;
+  endStr: string;
+  zhText: string;
+  enText: string;
+  overlapRatio: number;
+}
+
+export interface DualMergePreviewDto {
+  labelA: string;
+  labelB: string;
+  zhSourceLabel: string;
+  enSourceLabel: string;
+  pairedCount: number;
+  partialOverlapCount: number;
+  unpairedZhCount: number;
+  unpairedEnCount: number;
+  samplePairs: MergePairSampleDto[];
+  diagnostics: Diagnostic[];
+}
+
+export type BatchOutputMode =
+  | { kind: 'same_dir' }
+  | { kind: 'output_dir'; dir: string };
+
+export interface BatchExportRequest {
+  preset: PresetV2;
+  outputMode: BatchOutputMode;
+  maxJobs: number | null;
+}
+
+export interface BatchStartResponse {
+  total: number;
+  excludedDemoCount: number;
+}
+
+export type BatchFileStatus = 'ok' | 'warning' | 'failed' | 'cancelled';
+
+export interface BatchFileOutcomeDto {
+  fileId: string;
+  fileName: string;
+  status: BatchFileStatus;
+  outputPath: string | null;
+  transformedEvents: number;
+  protectedEvents: number;
+  passthroughEvents: number;
+  error: string | null;
+  diagnostics: Diagnostic[];
+}
+
+export interface BatchProgressEventDto {
+  total: number;
+  completed: number;
+  succeeded: number;
+  withWarnings: number;
+  failed: number;
+  cancelled: number;
+  currentFile: string;
+}
+
+export interface BatchExportReportDto {
+  total: number;
+  succeeded: number;
+  withWarnings: number;
+  failed: number;
+  cancelled: number;
+  elapsedMs: number;
+  items: BatchFileOutcomeDto[];
 }
 
 export interface ExportResultDto {

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { BookmarkPlus, Copy, Import, Trash2 } from 'lucide-react';
+import { BookmarkPlus, Copy, Import, Pipette, Trash2 } from 'lucide-react';
 import { encodePresetShareCode, importPresetText } from '../lib/tauriApi';
 import type { PresetV2, StoredPresetEntry } from '../types/api';
 import { StyleInspector } from './StyleInspector';
@@ -14,6 +14,7 @@ interface RightPresetPanelProps {
   onChangePreset: (updater: (prev: PresetV2) => PresetV2) => void;
   onSaveUserPreset: (name: string) => void;
   onDeleteUserPreset: (storageId: string) => void;
+  onOpenReferenceExtract: () => void;
   onNotify: (kind: 'info' | 'success' | 'error', text: string) => void;
 }
 
@@ -98,6 +99,7 @@ export function RightPresetPanel({
   onChangePreset,
   onSaveUserPreset,
   onDeleteUserPreset,
+  onOpenReferenceExtract,
   onNotify,
 }: RightPresetPanelProps) {
   const [importOpen, setImportOpen] = useState(false);
@@ -162,6 +164,14 @@ export function RightPresetPanel({
               影院级预设
             </span>
             <div className="flex items-center gap-1">
+              <button
+                onClick={onOpenReferenceExtract}
+                title="从参考 ASS 吸取样式"
+                className="rounded p-1 transition hover:bg-slate-500/15 cursor-pointer"
+                style={{ color: 'var(--accent)' }}
+              >
+                <Pipette className="h-3.5 w-3.5" />
+              </button>
               <button
                 onClick={() => {
                   setSaveName(activePreset.name);

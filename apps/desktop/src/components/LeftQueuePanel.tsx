@@ -4,12 +4,17 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Film,
   FileText,
+  FolderPlus,
+  Merge,
   ShieldCheck,
   Trash2,
   Upload,
+  XCircle,
 } from 'lucide-react';
-import type { FileSummaryDto } from '../types/api';
+import type { FileSummaryDto, ScanProgressEvent } from '../types/api';
 import type { FileScopeState } from '../store/useWorkspace';
 
 interface LeftQueuePanelProps {
@@ -19,6 +24,12 @@ interface LeftQueuePanelProps {
   onSelectFile: (fileId: string) => void;
   onRemoveFile: (fileId: string) => void;
   onOpenFiles: () => void;
+  onOpenFolder: () => void;
+  onOpenMkv: () => void;
+  onOpenMerge: () => void;
+  scanning: boolean;
+  scanProgress: ScanProgressEvent | null;
+  onCancelScan: () => void;
   onUpdateScope: (updater: (prev: FileScopeState) => FileScopeState) => void;
   width: number;
 }
@@ -30,6 +41,12 @@ export function LeftQueuePanel({
   onSelectFile,
   onRemoveFile,
   onOpenFiles,
+  onOpenFolder,
+  onOpenMkv,
+  onOpenMerge,
+  scanning,
+  scanProgress,
+  onCancelScan,
   onUpdateScope,
   width,
 }: LeftQueuePanelProps) {
@@ -95,6 +112,58 @@ export function LeftQueuePanel({
         </button>
       </div>
 
+      {/* Quick Tool Row */}
+      <div
+        className="grid grid-cols-3 gap-1 border-b px-2 py-1.5"
+        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel-elevated)' }}
+      >
+        <button
+          onClick={onOpenFolder}
+          title="异步安全扫描整季文件夹"
+          className="flex items-center justify-center gap-1 rounded border py-1 text-[10px] font-medium transition hover:border-amber-400/50 cursor-pointer"
+          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <FolderPlus className="h-3 w-3" />
+          文件夹
+        </button>
+        <button
+          onClick={onOpenMkv}
+          title="从 MKV 抽取内封字幕轨"
+          className="flex items-center justify-center gap-1 rounded border py-1 text-[10px] font-medium transition hover:border-amber-400/50 cursor-pointer"
+          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <Film className="h-3 w-3" />
+          MKV
+        </button>
+        <button
+          onClick={onOpenMerge}
+          title="双文件合轨向导"
+          className="flex items-center justify-center gap-1 rounded border py-1 text-[10px] font-medium transition hover:border-amber-400/50 cursor-pointer"
+          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <Merge className="h-3 w-3" />
+          合轨
+        </button>
+      </div>
+
+      {/* Scanning Banner */}
+      {scanning && (
+        <div
+          className="flex items-center justify-between gap-2 border-b px-3 py-1.5 text-[10px]"
+          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--accent-soft)' }}
+        >
+          <span className="truncate" style={{ color: 'var(--accent)' }}>
+            扫描中：{scanProgress?.scannedDirs ?? 0} 目录 · {scanProgress?.foundFiles ?? 0} 文件
+          </span>
+          <button
+            onClick={onCancelScan}
+            className="shrink-0 rounded px-1.5 py-0.5 text-red-400 hover:bg-red-500/15 cursor-pointer"
+          >
+            停止
+          </button>
+        </div>
+      )}
+
       {/* File List */}
       <div className="flex-1 overflow-y-auto p-2 space-y-1">
         {files.map((file) => {
@@ -133,6 +202,11 @@ export function LeftQueuePanel({
                   {file.isDemo && (
                     <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-400">演示</span>
                   )}
+                  {!file.isDemo && file.originLabel && (
+                    <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-violet-400">
+                      {file.originLabel}
+                    </span>
+                  )}
                   <span
                     className="rounded px-1.5 py-0.5 uppercase"
                     style={{
@@ -140,9 +214,21 @@ export function LeftQueuePanel({
                       color: 'var(--text-muted)',
                     }}
                   >
-                    {file.sourceFormat} · {file.playRes.effectiveX}×{file.playRes.effectiveY}
+                    {file.loaded
+                      ? `${file.sourceFormat} · ${file.playRes.effectiveX}×${file.playRes.effectiveY}`
+                      : file.sourceFormat}
                   </span>
-                  {file.needsConfirmationCount > 0 ? (
+                  {file.loadError ? (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-red-500/15 px-1.5 py-0.5 text-red-400">
+                      <XCircle className="h-2.5 w-2.5" />
+                      失败
+                    </span>
+                  ) : !file.loaded ? (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-slate-500/15 px-1.5 py-0.5 text-slate-400">
+                      <Clock className="h-2.5 w-2.5" />
+                      待加载
+                    </span>
+                  ) : file.needsConfirmationCount > 0 ? (
                     <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-400">
                       <AlertTriangle className="h-2.5 w-2.5" />
                       {file.needsConfirmationCount}
@@ -168,7 +254,7 @@ export function LeftQueuePanel({
           }}
         >
           <Upload className="h-4 w-4 opacity-70" />
-          拖入 ASS / SRT / VTT 字幕
+          拖入字幕 / 文件夹 / MKV
         </button>
       </div>
 

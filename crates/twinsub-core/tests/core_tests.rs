@@ -660,3 +660,54 @@ fn concurrent_16_thread_atomic_write_non_overwriting() {
         assert!(!name.ends_with(".tmp"), "Leftover temp file found: {name}");
     }
 }
+
+#[test]
+fn file_size_precheck_and_cancellable_mkv_scan() {
+    use std::sync::atomic::AtomicBool;
+    use twinsub_core::{ScanOptions, check_file_size_limit, scan_subtitle_files_with_options};
+
+    // Pre-read size guard rejects > HARD_FILE_SIZE_LIMIT (64 MiB) and allows exact boundary.
+    let hard = 64 * 1024 * 1024u64;
+    assert!(check_file_size_limit(hard).is_ok());
+    assert!(check_file_size_limit(hard + 1).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let sub_dir = dir.path().join("Season 1");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(sub_dir.join("ep01.ass"), b"[Script Info]\n").unwrap();
+    fs::write(sub_dir.join("ep01.mkv"), b"fake").unwrap();
+    fs::write(sub_dir.join("notes.txt"), b"ignore").unwrap();
+
+    let mut progress_hits = 0usize;
+    let res = scan_subtitle_files_with_options(
+        dir.path(),
+        ScanOptions { include_mkv: true },
+        None,
+        |_p| {
+            progress_hits += 1;
+        },
+    );
+    assert!(!res.cancelled);
+    assert_eq!(res.files.len(), 1);
+    assert_eq!(res.mkv_files.len(), 1);
+    assert!(progress_hits >= 1);
+
+    let res_no_mkv = scan_subtitle_files_with_options(
+        dir.path(),
+        ScanOptions { include_mkv: false },
+        None,
+        |_| {},
+    );
+    assert_eq!(res_no_mkv.files.len(), 1);
+    assert!(res_no_mkv.mkv_files.is_empty());
+
+    let cancel = AtomicBool::new(true);
+    let res_cancelled = scan_subtitle_files_with_options(
+        dir.path(),
+        ScanOptions { include_mkv: true },
+        Some(&cancel),
+        |_| {},
+    );
+    assert!(res_cancelled.cancelled);
+    assert!(res_cancelled.files.is_empty());
+}

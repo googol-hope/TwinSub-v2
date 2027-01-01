@@ -74,10 +74,23 @@ pub fn parse_subtitle_bytes(
     Ok(analyze_document(ass))
 }
 
+pub fn check_file_size_limit(len: u64) -> Result<(), CoreError> {
+    let limit = crate::encoding::HARD_FILE_SIZE_LIMIT as u64;
+    if len > limit {
+        return Err(CoreError::FileTooLarge {
+            size: len.min(usize::MAX as u64) as usize,
+            limit: crate::encoding::HARD_FILE_SIZE_LIMIT,
+        });
+    }
+    Ok(())
+}
+
 pub fn parse_subtitle_file(
     path: &Path,
     encoding_override: Option<&str>,
 ) -> Result<SubtitleDocument, CoreError> {
+    let meta = std::fs::metadata(path)?;
+    check_file_size_limit(meta.len())?;
     let bytes = std::fs::read(path)?;
     parse_subtitle_bytes(&bytes, Some(path), encoding_override)
 }

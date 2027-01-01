@@ -1,14 +1,31 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   AppPreferences,
+  BatchExportReportDto,
+  BatchExportRequest,
+  BatchProgressEventDto,
+  BatchStartResponse,
+  ClassifiedPathsDto,
+  DualMergeCommitRequest,
+  DualMergePreviewDto,
+  DualMergeRequest,
   ExportResultDto,
+  ExtractMkvResponse,
   FileSummaryDto,
   InitWorkspaceResponse,
+  MkvExtractProgressEvent,
+  MkvProbeResult,
   OpenFilesResponse,
   ParsedPreviewFrame,
   PresetV2,
   PreviewFrameMeta,
   PreviewRenderRequest,
+  ReferenceAssInspectDto,
+  ReferenceExtractRequest,
+  ReferenceExtractionResult,
+  ScanFolderResponse,
+  ScanProgressEvent,
   StoredPresetEntry,
   TransformMode,
 } from '../types/api';
@@ -32,8 +49,74 @@ export async function initWorkspace(): Promise<InitWorkspaceResponse> {
   return invoke<InitWorkspaceResponse>('init_workspace');
 }
 
+export async function classifyDroppedPaths(paths: string[]): Promise<ClassifiedPathsDto> {
+  return invoke<ClassifiedPathsDto>('classify_dropped_paths', { paths });
+}
+
 export async function openSubtitleFiles(paths: string[]): Promise<OpenFilesResponse> {
   return invoke<OpenFilesResponse>('open_subtitle_files', { paths });
+}
+
+export async function selectAndLoadFile(fileId: string): Promise<FileSummaryDto> {
+  return invoke<FileSummaryDto>('select_and_load_file', { fileId });
+}
+
+export async function scanFolderToQueue(
+  folderPath: string,
+  includeMkv = true,
+): Promise<ScanFolderResponse> {
+  return invoke<ScanFolderResponse>('scan_folder_to_queue', { folderPath, includeMkv });
+}
+
+export async function cancelFolderScan(): Promise<void> {
+  return invoke<void>('cancel_folder_scan');
+}
+
+export async function probeMkvFile(path: string): Promise<MkvProbeResult> {
+  return invoke<MkvProbeResult>('probe_mkv_file', { path });
+}
+
+export async function extractMkvToWorkspace(
+  path: string,
+  trackNumbers: number[],
+): Promise<ExtractMkvResponse> {
+  return invoke<ExtractMkvResponse>('extract_mkv_to_workspace', { path, trackNumbers });
+}
+
+export async function inspectReferenceAss(params: {
+  path: string | null;
+  fileId: string | null;
+  encoding: string | null;
+}): Promise<ReferenceAssInspectDto> {
+  return invoke<ReferenceAssInspectDto>('inspect_reference_ass', params);
+}
+
+export async function extractPresetFromReference(
+  request: ReferenceExtractRequest,
+): Promise<ReferenceExtractionResult> {
+  return invoke<ReferenceExtractionResult>('extract_preset_from_reference', { request });
+}
+
+export async function previewDualFileMerge(
+  request: DualMergeRequest,
+): Promise<DualMergePreviewDto> {
+  return invoke<DualMergePreviewDto>('preview_dual_file_merge', { request });
+}
+
+export async function commitDualFileMerge(
+  request: DualMergeCommitRequest,
+): Promise<FileSummaryDto> {
+  return invoke<FileSummaryDto>('commit_dual_file_merge', { request });
+}
+
+export async function startBatchExport(
+  request: BatchExportRequest,
+): Promise<BatchStartResponse> {
+  return invoke<BatchStartResponse>('start_batch_export', { request });
+}
+
+export async function cancelBatchExport(): Promise<void> {
+  return invoke<void>('cancel_batch_export');
 }
 
 export async function reloadFileEncoding(
@@ -99,4 +182,20 @@ export async function encodePresetShareCode(preset: PresetV2): Promise<string> {
 
 export async function savePreferences(prefs: AppPreferences): Promise<void> {
   return invoke<void>('save_preferences', { prefs });
+}
+
+export function onScanProgress(cb: (ev: ScanProgressEvent) => void): Promise<UnlistenFn> {
+  return listen<ScanProgressEvent>('twinsub://scan-progress', (e) => cb(e.payload));
+}
+
+export function onMkvProgress(cb: (ev: MkvExtractProgressEvent) => void): Promise<UnlistenFn> {
+  return listen<MkvExtractProgressEvent>('twinsub://mkv-progress', (e) => cb(e.payload));
+}
+
+export function onBatchProgress(cb: (ev: BatchProgressEventDto) => void): Promise<UnlistenFn> {
+  return listen<BatchProgressEventDto>('twinsub://batch-export-progress', (e) => cb(e.payload));
+}
+
+export function onBatchFinished(cb: (ev: BatchExportReportDto) => void): Promise<UnlistenFn> {
+  return listen<BatchExportReportDto>('twinsub://batch-export-finished', (e) => cb(e.payload));
 }

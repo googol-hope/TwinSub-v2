@@ -34,6 +34,13 @@
 ### ADR-006：程序化电影场景底图
 - **决策**：内置 4 套观影底图（深夜暗场 / 雪地高亮 / 高对比纹理 / 纯黑影院）使用纯 Canvas 程序化绘制（零大体积静态图、任意 DPI 锐利），同时支持用户拖入任意真实电影截图作为底图。
 
+### ADR-007：纯 Rust MKV 内封字幕抽取（`twinsub-mkv`）
+- **决策**：新增独立 `crates/twinsub-mkv`，采用 `matroska-demuxer 0.9` + `flate2`（`default-features = false`, `features = ["rust_backend"]` 纯 Rust `miniz_oxide`），零 FFmpeg / 零 C 编译器依赖。
+- **细节**：探测仅读取 EBML Header / SegmentInfo / Tracks；抽取采用单遍流式扫描并按 `ReadOrder` 重排 ASS Block；`zlib` 解压带 4 MiB 单包上限防压缩炸弹；图形轨（PGS/VobSub）明确灰显提示需 OCR。
+
+### ADR-008：懒加载 LRU 队列与流式有界并发批导出
+- **决策**：大目录扫描先以 Lazy 轻量占位入队（不全文常驻内存），预览时按需解析并缓存至上限 8 份磁盘文档的 LRU（Demo 与内存虚拟源永久 pin）。批导出采用 `min(4, num_cpus)` 有界线程池，逐文件 `load → convert → atomic_write_non_overwriting → drop(doc)`，配合原子取消令牌实现优雅停止（等待正在落盘的当前文件安全写完，零半成品零 `.tmp` 残留）。
+
 ---
 
 ## 二、已踩平的平台与 CI 坑（避坑速查）
@@ -51,3 +58,4 @@
 | **Windows + Tauri 托管状态** | `State<'_, AppState>` 不满足 `Send` | `WindowsJobObject` 含裸 Win32 `HANDLE` | 在 `supervisor.rs` 为独占拥有的 `WindowsJobObject` 实现 `unsafe impl Send` |
 | **Rust Edition 2024** | `expected identifier, found reserved keyword gen` | `gen` 为 2024 Edition 保留字 | 变量/参数统一命名为 `generation` |
 | **公开仓库合规** | `testsubs/` 含商业影视字幕文件 | 本地真实样本误入 `git add -A` 暂存区 | `.gitignore` 严格忽略 `/testsubs/`，公开仓仅保留合成样本 `tests/fixtures/` |
+| **`matroska-demuxer` 版本差异** | `0.5.0` 的 `Frame` 无 `duration`、`ContentEncoding` 字段不同 | crates.io 最高 compatible 锁在了 `0.5.0` | 显式升级至 `matroska-demuxer = "0.9"`（含 `frame.duration: Option<u64>` 与 `ContentCompAlgo::{Zlib, Stripping}`），进度追踪改用 `Arc<AtomicU64>` 包装 `ProgressReader` |

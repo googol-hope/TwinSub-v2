@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/twinsub-core",
+    "crates/twinsub-mkv",
     "crates/twinsub-render-client",
     "crates/twinsub-render-worker",
     "crates/twinsub-cli",
@@ -39,4 +40,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
 ] }
 twinsub-core = { path = "crates/twinsub-core" }
+twinsub-mkv = { path = "crates/twinsub-mkv" }
 twinsub-render-client = { path = "crates/twinsub-render-client" }
+matroska-demuxer = "0.9"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

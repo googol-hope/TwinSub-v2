@@ -11,8 +11,9 @@ use twinsub_core::{
     ConvertOptions, Diagnostic, MergeRoleHint, OutputMode, PresetV2, TransformMode,
     atomic_write_non_overwriting, build_micro_ass_for_event, convert_document, extract_from_event,
     extract_from_styles, find_builtin_preset, merge_dual_files, parse_preset_json,
-    parse_subtitle_file, scan_subtitle_files,
+    parse_subtitle_bytes, parse_subtitle_file, scan_subtitle_files,
 };
+use twinsub_mkv::{extract_mkv_tracks, probe_mkv_tracks};
 use twinsub_render_client::{
     BackdropMode, RenderFrameRequest, RenderWorkerSupervisor, WorkerConfig, encode_rgba_to_png,
 };
@@ -165,6 +166,35 @@ enum Commands {
         force: bool,
         #[arg(long)]
         encoding: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Probe or extract embedded subtitle tracks from an MKV file (pure Rust, zero FFmpeg).
+    Mkv {
+        #[command(subcommand)]
+        action: MkvCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum MkvCommands {
+    /// List embedded subtitle tracks inside an MKV file without scanning video data.
+    Tracks {
+        input: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extract embedded text subtitle tracks (optionally styling them with a preset).
+    Extract {
+        input: PathBuf,
+        #[arg(long)]
+        track: Vec<u64>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -664,6 +694,138 @@ fn main() -> Result<()> {
                 }
             }
         }
+
+        Commands::Mkv { action } => match action {
+            MkvCommands::Tracks { input, json } => {
+                let probe = probe_mkv_tracks(&input)
+                    .with_context(|| format!("Failed to probe MKV '{}'", input.display()))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&probe)?);
+                } else {
+                    println!(
+                        "MKV: {} ({:.1} MB) — {} subtitle track(s)",
+                        probe.file_name,
+                        probe.file_size_bytes as f64 / (1024.0 * 1024.0),
+                        probe.tracks.len()
+                    );
+                    for t in &probe.tracks {
+                        let status = if t.supported { "OK" } else { "UNSUPPORTED" };
+                        let lang = t.language.as_deref().unwrap_or("-");
+                        let name = t.name.as_deref().unwrap_or("");
+                        println!(
+                            "  #{} [{}] {} lang={} {}{}{}",
+                            t.track_number,
+                            status,
+                            t.codec_id,
+                            lang,
+                            name,
+                            if t.is_default { " (default)" } else { "" },
+                            if t.is_forced { " (forced)" } else { "" },
+                        );
+                        if let Some(reason) = &t.unsupported_reason {
+                            println!("      Note: {reason}");
+                        }
+                    }
+                }
+            }
+            MkvCommands::Extract {
+                input,
+                track,
+                preset,
+                out_dir,
+                force,
+                json,
+            } => {
+                let loaded_preset = if let Some(spec) = preset.as_deref() {
+                    Some(load_preset(spec)?.0)
+                } else {
+                    None
+                };
+                let extracted = extract_mkv_tracks(&input, &track, None, |_| {})
+                    .with_context(|| format!("Failed to extract MKV '{}'", input.display()))?;
+                let target_dir = out_dir.unwrap_or_else(|| {
+                    input
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                });
+                let video_stem = input
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "video".to_string());
+                let protected = HashSet::from([input.clone()]);
+                let mut report_items = Vec::with_capacity(extracted.len());
+
+                for item in extracted {
+                    let (target, bytes, styled_stats, mut diags) =
+                        if let Some(preset_v2) = &loaded_preset {
+                            let doc = parse_subtitle_bytes(
+                                item.content.as_bytes(),
+                                Some(Path::new(&item.suggested_filename)),
+                                Some("utf-8"),
+                            )?;
+                            let opts = ConvertOptions {
+                                mode: if force {
+                                    TransformMode::Force
+                                } else {
+                                    TransformMode::Normal
+                                },
+                                ..Default::default()
+                            };
+                            let res = convert_document(&doc, preset_v2, &opts);
+                            let lang_tag = item
+                                .info
+                                .language
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| format!("track{}", item.info.track_number));
+                            let out_name = format!("{video_stem}.{lang_tag}.twinsub.ass");
+                            (
+                                target_dir.join(out_name),
+                                res.ass_text.into_bytes(),
+                                Some(res.stats),
+                                res.diagnostics,
+                            )
+                        } else {
+                            (
+                                target_dir.join(&item.suggested_filename),
+                                item.content.into_bytes(),
+                                None,
+                                Vec::new(),
+                            )
+                        };
+                    let written = atomic_write_non_overwriting(&target, &bytes, &protected)?;
+                    if !json {
+                        println!(
+                            "Track #{} ({}) -> {} ({} cues)",
+                            item.info.track_number,
+                            item.info.codec_id,
+                            written.display(),
+                            item.cue_count
+                        );
+                    }
+                    report_items.push(serde_json::json!({
+                        "trackNumber": item.info.track_number,
+                        "codecId": item.info.codec_id,
+                        "output": written.display().to_string(),
+                        "cueCount": item.cue_count,
+                        "stats": styled_stats,
+                        "mkvDiagnostics": item.diagnostics,
+                        "diagnostics": diags.drain(..).collect::<Vec<_>>(),
+                    }));
+                }
+
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "source": input.display().to_string(),
+                            "tracks": report_items,
+                        }))?
+                    );
+                }
+            }
+        },
     }
 
     Ok(())

@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  cancelFolderScan,
   deleteUserPreset,
   initWorkspace,
   isTauriRuntime,
+  onScanProgress,
   openSubtitleFiles,
   refreshSystemFonts,
   removeFile as apiRemoveFile,
   savePreferences,
   saveUserPreset,
+  scanFolderToQueue,
+  selectAndLoadFile,
   updateFileScope,
 } from '../lib/tauriApi';
 import type {
@@ -15,6 +19,7 @@ import type {
   CompareMode,
   FileSummaryDto,
   PresetV2,
+  ScanProgressEvent,
   StoredPresetEntry,
   ThemeMode,
   TransformMode,
@@ -105,6 +110,8 @@ export function useWorkspace() {
   const [zoomFocus, setZoomFocus] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [fontOverrides, setFontOverrides] = useState<Record<string, string>>({});
+  const [scanning, setScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState<ScanProgressEvent | null>(null);
   const [toast, setToast] = useState<{ kind: 'info' | 'success' | 'error'; text: string } | null>(
     null,
   );
@@ -256,27 +263,74 @@ export function useWorkspace() {
     [activeFile, isTauri],
   );
 
+  const appendWorkspaceFiles = useCallback(
+    (added: FileSummaryDto[], autoSelectFirst = true) => {
+      if (added.length === 0) return;
+      setFiles((prev) => [...prev, ...added]);
+      setScopes((prev) => {
+        const copy = { ...prev };
+        for (const f of added) {
+          copy[f.id] = {
+            selectedStyles: f.selectedStyles,
+            excludedEvents: f.events.filter((e) => e.excluded).map((e) => e.id),
+            orderOverrides: Object.fromEntries(
+              f.events.filter((e) => e.orderOverride !== null).map((e) => [e.id, e.orderOverride!]),
+            ),
+            mode: f.mode,
+          };
+        }
+        return copy;
+      });
+      if (autoSelectFirst) {
+        setActiveFileId(added[0].id);
+        setActiveEventId(added[0].events[0]?.id ?? 1);
+      }
+    },
+    [],
+  );
+
+  const selectFile = useCallback(
+    async (fileId: string) => {
+      setActiveFileId(fileId);
+      const target = files.find((f) => f.id === fileId);
+      if (!target) return;
+      if (target.loaded) {
+        setActiveEventId(target.events[0]?.id ?? 1);
+        return;
+      }
+      if (!isTauri) return;
+      try {
+        const hydrated = await selectAndLoadFile(fileId);
+        setFiles((prev) => prev.map((f) => (f.id === fileId ? hydrated : f)));
+        setScopes((prev) => ({
+          ...prev,
+          [fileId]: prev[fileId]?.selectedStyles.length
+            ? prev[fileId]
+            : {
+                selectedStyles: hydrated.selectedStyles,
+                excludedEvents: [],
+                orderOverrides: {},
+                mode: hydrated.mode,
+              },
+        }));
+        setActiveEventId(hydrated.events[0]?.id ?? 1);
+      } catch (e) {
+        setFiles((prev) =>
+          prev.map((f) => (f.id === fileId ? { ...f, loadError: String(e) } : f)),
+        );
+        showToast('error', `载入失败：${String(e)}`);
+      }
+    },
+    [files, isTauri, showToast],
+  );
+
   const addFilesByPaths = useCallback(
     async (paths: string[]) => {
       if (!isTauri || paths.length === 0) return;
       try {
         const res = await openSubtitleFiles(paths);
         if (res.added.length > 0) {
-          setFiles((prev) => [...prev, ...res.added]);
-          setScopes((prev) => {
-            const copy = { ...prev };
-            for (const f of res.added) {
-              copy[f.id] = {
-                selectedStyles: f.selectedStyles,
-                excludedEvents: [],
-                orderOverrides: {},
-                mode: f.mode,
-              };
-            }
-            return copy;
-          });
-          setActiveFileId(res.added[0].id);
-          setActiveEventId(res.added[0].events[0]?.id ?? 1);
+          appendWorkspaceFiles(res.added, true);
           showToast('success', `已载入 ${res.added.length} 份字幕文件`);
         }
         if (res.errors.length > 0) {
@@ -286,8 +340,53 @@ export function useWorkspace() {
         showToast('error', `打开失败：${String(e)}`);
       }
     },
-    [isTauri, showToast],
+    [isTauri, appendWorkspaceFiles, showToast],
   );
+
+  const addFolderByPath = useCallback(
+    async (folderPath: string) => {
+      if (!isTauri) return [];
+      setScanning(true);
+      setScanProgress({ scannedDirs: 0, foundFiles: 0, skippedEntries: 0 });
+      let unlisten: (() => void) | undefined;
+      try {
+        unlisten = await onScanProgress((ev) => setScanProgress(ev));
+      } catch {
+        // ignore listener failure
+      }
+      try {
+        const res = await scanFolderToQueue(folderPath, true);
+        if (res.added.length > 0) {
+          appendWorkspaceFiles(res.added, false);
+          showToast(
+            'success',
+            res.cancelled
+              ? `扫描已停止，已加入 ${res.added.length} 份字幕`
+              : `已安全扫描并加入 ${res.added.length} 份字幕（按需懒加载）`,
+          );
+          if (activeFile?.isDemo && res.added[0]) {
+            await selectFile(res.added[0].id);
+          }
+        } else if (res.mkvFiles.length === 0) {
+          showToast('info', res.cancelled ? '扫描已取消' : '未在该文件夹中发现字幕文件');
+        }
+        return res.mkvFiles;
+      } catch (e) {
+        showToast('error', `扫描失败：${String(e)}`);
+        return [];
+      } finally {
+        unlisten?.();
+        setScanning(false);
+        setScanProgress(null);
+      }
+    },
+    [isTauri, appendWorkspaceFiles, activeFile?.isDemo, selectFile, showToast],
+  );
+
+  const handleCancelFolderScan = useCallback(async () => {
+    if (!isTauri) return;
+    await cancelFolderScan().catch(() => {});
+  }, [isTauri]);
 
   const removeFile = useCallback(
     async (fileId: string) => {
@@ -389,7 +488,13 @@ export function useWorkspace() {
     setFontOverrides,
     toast,
     showToast,
+    scanning,
+    scanProgress,
+    handleCancelFolderScan,
+    selectFile,
+    appendWorkspaceFiles,
     addFilesByPaths,
+    addFolderByPath,
     removeFile,
     handleRefreshFonts,
     handleSaveUserPreset,
