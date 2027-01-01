@@ -447,6 +447,12 @@ impl RenderWorkerSupervisor {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         if self.config.allow_test_hooks {
             cmd.env("TWINSUB_WORKER_ALLOW_TEST_HOOKS", "1");
         }

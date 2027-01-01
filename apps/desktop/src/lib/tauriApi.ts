@@ -34,14 +34,29 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-export function parseBinaryPreviewFrame(buffer: ArrayBuffer): ParsedPreviewFrame {
-  const view = new DataView(buffer);
+export function parseBinaryPreviewFrame(
+  input: ArrayBuffer | Uint8Array | number[],
+): ParsedPreviewFrame {
+  let bytes: Uint8Array;
+  if (input instanceof ArrayBuffer) {
+    bytes = new Uint8Array(input);
+  } else if (input instanceof Uint8Array) {
+    bytes = input;
+  } else if (Array.isArray(input)) {
+    bytes = new Uint8Array(input);
+  } else {
+    throw new TypeError(`Unexpected preview frame payload type: ${typeof input}`);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const metaLen = view.getUint32(0, true);
-  const metaBytes = new Uint8Array(buffer, 4, metaLen);
+  const metaBytes = bytes.subarray(4, 4 + metaLen);
   const metaJson = new TextDecoder('utf-8').decode(metaBytes);
   const meta = JSON.parse(metaJson) as PreviewFrameMeta;
-  const rgbaOffset = 4 + metaLen;
-  const rgba = new Uint8ClampedArray(buffer, rgbaOffset, buffer.byteLength - rgbaOffset);
+  const rgba = new Uint8ClampedArray(
+    bytes.buffer,
+    bytes.byteOffset + 4 + metaLen,
+    bytes.byteLength - (4 + metaLen),
+  );
   return { meta, rgba };
 }
 
@@ -143,8 +158,10 @@ export async function updateFileScope(params: {
 export async function renderPreviewFrame(
   request: PreviewRenderRequest,
 ): Promise<ParsedPreviewFrame> {
-  const buffer = await invoke<ArrayBuffer>('render_preview_frame', { request });
-  return parseBinaryPreviewFrame(buffer);
+  const payload = await invoke<ArrayBuffer | Uint8Array | number[]>('render_preview_frame', {
+    request,
+  });
+  return parseBinaryPreviewFrame(payload);
 }
 
 export async function exportSingleAss(params: {
