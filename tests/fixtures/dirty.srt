@@ -1,0 +1,13 @@
+1
+00:00:01.000 --> 00:00:03.500 align:start position:10%
+{\an8}<b><i>你好世界</b>
+{sighs} Hello world
+
+2
+00:00:04,000 --> 00:00:04,004
+瞬间坍塌条目
+Collapsed cue
+
+3
+00:00:05,000 --> 00:00:08,000
+AI、GPT 和 API 都很好用\NAI, GPT, and API are great.

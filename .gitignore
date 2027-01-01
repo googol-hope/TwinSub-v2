@@ -1,0 +1,5 @@
+/target
+/testsubs/
+*.tmp
+.DS_Store
+Thumbs.db

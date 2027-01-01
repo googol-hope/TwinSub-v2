@@ -1,0 +1,35 @@
+[Script Info]
+Title: TwinSub Comprehensive Fixture
+ScriptType: v4.00+
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Subtitle,Microsoft YaHei,50,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,60,60,40,1
+Style: BoldMain,Microsoft YaHei,50,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,60,60,40,1
+Style: Narration_Italic,Microsoft YaHei,46,&H00DDDDDD,&H000000FF,&H00000000,&H80000000,0,-1,0,0,100,100,0,0,1,2,1,2,60,60,40,1
+Style: Sign_Top,Arial,40,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,0,8,20,20,20,1
+Style: OP1,Arial,42,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,20,1
+Style: Title_Card,Arial,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,5,20,20,20,1
+Style: Lyrics_ED,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,1,8,20,20,20,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:01.00,Subtitle,,0,0,0,,Keep this comment byte-identical
+Dialogue: 0,0:00:01.00,0:00:04.00,Subtitle,,0,0,0,,你好，世界！\NHello, world!
+Dialogue: 0,0:00:04.50,0:00:07.50,Subtitle,,0,0,0,,这是{\i1}重点{\i0}测试\NThis is an {\i1}important{\i0} test.
+Dialogue: 0,0:00:08.00,0:00:10.00,Subtitle,,0,0,0,,{\t(0,500,\fscx120)}动画特效\NAnimated line
+Dialogue: 0,0:00:10.50,0:00:12.50,Subtitle,,0,0,0,,{\kf50}卡拉{\kf50}OK\NKaraoke
+Dialogue: 0,0:00:13.00,0:00:15.00,Subtitle,,0,0,0,,{\p1}m 0 0 l 100 0 100 100 0 100{\p0}
+Dialogue: 0,0:00:15.50,0:00:17.50,Subtitle,,0,0,0,,{\clip(m 0 0 l 50 0 50 50)}矢量遮罩\NVector clip
+Dialogue: 0,0:00:18.00,0:00:20.00,Subtitle,,0,0,0,,{\pos(960,200)}定位招牌\NPositioned sign
+Dialogue: 0,0:00:20.50,0:00:22.50,Subtitle,,0,0,0,Scroll up;200;100;5,滚动字幕\NScrolling effect
+Dialogue: 0,0:00:23.00,0:00:25.00,Subtitle,,0,0,0,,{\unknownext1}未知标签\NOpaque tag
+Dialogue: 0,0:00:25.50,0:00:27.50,Sign_Top,,0,0,0,,第三街区\N3rd Street
+Dialogue: 0,0:00:28.00,0:00:30.00,Subtitle,,0,0,0,,好的\NYes.
+Dialogue: 0,0:00:30.50,0:00:33.00,Subtitle,,0,0,0,,AI、GPT 和 API 都很好用\NAI, GPT, and API are great.
+Dialogue: 0,0:00:33.50,0:00:36.00,Subtitle,,0,0,0,,第一句中文\NMiddle English\N第二句中文
+Dialogue: 0,0:00:36.50,0:00:39.00,Narration_Italic,,0,0,0,,内心独白\NInner thoughts

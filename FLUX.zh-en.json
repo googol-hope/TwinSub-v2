@@ -1,0 +1,35 @@
+{
+  "Alignment": 2,
+  "BackgroundBox": false,
+  "Chinese": {
+    "Bold": false,
+    "Color": "#FFFFFF",
+    "Font": "Microsoft YaHei",
+    "Italic": false,
+    "Outline": 1,
+    "OutlineColor": "#000000",
+    "Shadow": 1,
+    "Size": 20,
+    "Spacing": 0,
+    "Transparency": 0
+  },
+  "ChineseFirst": true,
+  "English": {
+    "Bold": false,
+    "Color": "#FF9200",
+    "Font": "Arial",
+    "Italic": true,
+    "Outline": 1,
+    "OutlineColor": "#000000",
+    "Shadow": 0.5,
+    "Size": 12,
+    "Spacing": 0,
+    "Transparency": 0
+  },
+  "MarginBottom": 5,
+  "MarginHorizontal": 10,
+  "Name": "VisionQuest.S01E07.Immolation.1080p.DSNP.WEB-DL.DDP5.1.Atmos.H.264-FLUX.zh-en",
+  "ReferenceHeight": 1080,
+  "ReferenceWidth": 1920,
+  "Version": 1
+}
