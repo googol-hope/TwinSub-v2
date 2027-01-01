@@ -184,6 +184,7 @@ fn main() {
     if target.contains("windows-gnu") {
         println!("cargo:rustc-link-lib=stdc++");
         println!("cargo:rustc-link-lib=dwrite");
+        println!("cargo:rustc-link-lib=user32");
         println!("cargo:rustc-link-lib=gdi32");
         println!("cargo:rustc-link-lib=ole32");
         println!("cargo:rustc-link-lib=uuid");
@@ -192,6 +193,7 @@ fn main() {
         println!("cargo:rustc-link-lib=m");
     } else if target.contains("windows-msvc") {
         println!("cargo:rustc-link-lib=dwrite");
+        println!("cargo:rustc-link-lib=user32");
         println!("cargo:rustc-link-lib=gdi32");
         println!("cargo:rustc-link-lib=ole32");
         println!("cargo:rustc-link-lib=uuid");
