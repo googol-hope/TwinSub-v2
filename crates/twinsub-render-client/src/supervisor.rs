@@ -102,6 +102,10 @@ struct LiveWorker {
 #[cfg(windows)]
 struct WindowsJobObject(windows_sys::Win32::Foundation::HANDLE);
 
+// SAFETY: The Win32 Job Object handle is exclusively owned by this struct and only closed on Drop.
+#[cfg(windows)]
+unsafe impl Send for WindowsJobObject {}
+
 #[cfg(windows)]
 impl WindowsJobObject {
     fn attach_child(child: &Child) -> Option<Self> {

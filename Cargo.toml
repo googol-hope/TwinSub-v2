@@ -6,6 +6,9 @@ members = [
     "crates/twinsub-render-worker",
     "crates/twinsub-cli",
 ]
+exclude = [
+    "apps/desktop/src-tauri",
+]
 
 [workspace.package]
 version = "0.1.0"

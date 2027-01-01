@@ -229,19 +229,18 @@ def ensure_zlib_artifacts(prefix: Path, is_msvc: bool) -> None:
                     shutil.copy2(src, libz)
                     break
         pc_file = pc_dir / "zlib.pc"
-        if not pc_file.exists():
-            pc_text = (
-                f"prefix={to_posix(prefix)}\n"
-                f"exec_prefix=${{prefix}}\n"
-                f"libdir=${{exec_prefix}}/lib\n"
-                f"includedir=${{prefix}}/include\n\n"
-                f"Name: zlib\n"
-                f"Description: zlib compression library\n"
-                f"Version: 1.4\n"
-                f"Libs: -L${{libdir}} -lzlibstatic\n"
-                f"Cflags: -I${{includedir}}\n"
-            )
-            pc_file.write_text(pc_text, encoding="utf-8")
+        pc_text = (
+            f"prefix={to_posix(prefix)}\n"
+            f"exec_prefix=${{prefix}}\n"
+            f"libdir=${{exec_prefix}}/lib\n"
+            f"includedir=${{prefix}}/include\n\n"
+            f"Name: zlib\n"
+            f"Description: zlib compression library\n"
+            f"Version: 1.4\n"
+            f"Libs: -L${{libdir}} -lzlibstatic\n"
+            f"Cflags: -I${{includedir}}\n"
+        )
+        pc_file.write_text(pc_text, encoding="utf-8")
 
 
 def ensure_libpng_artifacts(prefix: Path, is_msvc: bool) -> None:
@@ -282,6 +281,21 @@ def ensure_libpng_artifacts(prefix: Path, is_msvc: bool) -> None:
                 if src.exists():
                     shutil.copy2(src, libpng16)
                     break
+        for name in ("libpng16.pc", "libpng.pc"):
+            pc_text = (
+                f"prefix={to_posix(prefix)}\n"
+                f"exec_prefix=${{prefix}}\n"
+                f"libdir=${{exec_prefix}}/lib\n"
+                f"includedir=${{prefix}}/include/libpng16\n\n"
+                f"Name: libpng\n"
+                f"Description: Loads and saves PNG files\n"
+                f"Version: 1.6.59\n"
+                f"Requires.private: zlib\n"
+                f"Libs: -L${{libdir}} -llibpng16_static\n"
+                f"Libs.private: -lzlibstatic\n"
+                f"Cflags: -I${{includedir}}\n"
+            )
+            (pc_dir / name).write_text(pc_text, encoding="utf-8")
 
 
 def write_manifest(prefix: Path) -> Path:
@@ -359,11 +373,20 @@ def build_all(target: str, force: bool) -> None:
 
     env = os.environ.copy()
     pc_dir = str((prefix / "lib" / "pkgconfig").resolve())
-    env["PKG_CONFIG_PATH"] = pc_dir
-    env["PKG_CONFIG_LIBDIR"] = pc_dir
+    if is_linux:
+        # Keep system pkg-config directories accessible so fontconfig.pc resolves.
+        existing = env.get("PKG_CONFIG_PATH", "")
+        env["PKG_CONFIG_PATH"] = f"{pc_dir}{os.pathsep}{existing}" if existing else pc_dir
+        env.pop("PKG_CONFIG_LIBDIR", None)
+    else:
+        env["PKG_CONFIG_PATH"] = pc_dir
+        env["PKG_CONFIG_LIBDIR"] = pc_dir
     env["PKG_CONFIG"] = pkg_config
     # Avoid leaking system flags or forcing dynamic linking.
-    if is_windows and not is_msvc:
+    if is_msvc:
+        env["CC"] = "cl"
+        env["CXX"] = "cl"
+    elif is_windows:
         env.setdefault("CFLAGS", "-O2")
         env.setdefault("CXXFLAGS", "-O2")
 
@@ -471,6 +494,7 @@ def build_all(target: str, force: bool) -> None:
                     "-Dbzip2=disabled",
                     "-Dbrotli=disabled",
                     "-Dharfbuzz=disabled",
+                    "-Dhvf=disabled",
                     "-Dtests=disabled",
                 ],
                 env=env,
@@ -531,6 +555,16 @@ def build_all(target: str, force: bool) -> None:
             run(args, env=env)
             run([meson, "compile", "-C", str(bld_dir)], env=env)
             run([meson, "install", "-C", str(bld_dir)], env=env)
+
+    if is_msvc:
+        # Meson outputs `lib<name>.a` even on MSVC; normalize to `<name>.lib` so link.exe resolves `static=<name>`.
+        lib_dir = prefix / "lib"
+        for p in list(lib_dir.glob("lib*.a")):
+            stem = p.stem
+            if stem.startswith("lib"):
+                out_lib = lib_dir / f"{stem[3:]}.lib"
+                if not out_lib.exists():
+                    shutil.copy2(p, out_lib)
 
     write_manifest(prefix)
 

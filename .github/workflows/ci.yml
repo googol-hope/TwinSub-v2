@@ -45,6 +45,10 @@ jobs:
           brew install ninja cmake pkg-config nasm
           python -m pip install --upgrade meson
 
+      - name: Set up MSVC developer environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Install native build tools (Windows)
         if: runner.os == 'Windows'
         run: |
@@ -56,7 +60,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor/libass/${{ matrix.target }}
-          key: libass-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-${{ matrix.target }}
+          key: libass-v3-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-${{ matrix.target }}
 
       - name: Build static libass
         if: steps.cache-libass.outputs.cache-hit != 'true'
@@ -76,3 +80,25 @@ jobs:
 
       - name: Build workspace (release)
         run: cargo build --workspace --release
+
+  desktop-frontend:
+    name: desktop-frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Type-check and build frontend
+        working-directory: apps/desktop
+        run: npm run build
