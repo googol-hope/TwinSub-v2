@@ -177,7 +177,7 @@ fn main() {
     if let Some(png) = pick_lib(&lib_dir, &["png16", "libpng16_static", "png", "libpng"]) {
         println!("cargo:rustc-link-lib=static={png}");
     }
-    if let Some(z) = pick_lib(&lib_dir, &["z", "zlibstatic", "zlib"]) {
+    if let Some(z) = pick_lib(&lib_dir, &["z", "zlibstatic", "libzs", "zs", "zlib"]) {
         println!("cargo:rustc-link-lib=static={z}");
     }
 

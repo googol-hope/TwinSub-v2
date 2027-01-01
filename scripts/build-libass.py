@@ -223,7 +223,7 @@ def ensure_zlib_artifacts(prefix: Path, is_msvc: bool) -> None:
     else:
         libz = lib_dir / "zlibstatic.lib"
         if not libz.exists():
-            for cand in ("zs.lib", "z.lib", "zlib.lib"):
+            for cand in ("libzs.lib", "zs.lib", "z.lib", "zlib.lib"):
                 src = lib_dir / cand
                 if src.exists():
                     shutil.copy2(src, libz)

@@ -60,7 +60,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vendor/libass/${{ matrix.target }}
-          key: libass-v3-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-${{ matrix.target }}
+          key: libass-v4-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-${{ matrix.target }}
 
       - name: Build static libass
         if: steps.cache-libass.outputs.cache-hit != 'true'

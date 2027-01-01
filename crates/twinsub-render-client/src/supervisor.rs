@@ -572,13 +572,13 @@ impl Drop for RenderWorkerSupervisor {
 
 fn resolve_worker_binary(explicit: Option<&std::path::Path>) -> Result<PathBuf, RenderClientError> {
     if let Some(p) = explicit {
-        if p.exists() {
+        if p.is_file() {
             return Ok(p.to_path_buf());
         }
     }
     if let Ok(env_path) = std::env::var("TWINSUB_RENDER_WORKER_PATH") {
         let p = PathBuf::from(env_path);
-        if p.exists() {
+        if p.is_file() {
             return Ok(p);
         }
     }
@@ -592,13 +592,14 @@ fn resolve_worker_binary(explicit: Option<&std::path::Path>) -> Result<PathBuf, 
     if let Ok(curr) = std::env::current_exe() {
         if let Some(dir) = curr.parent() {
             let direct = dir.join(exe_name);
-            if direct.exists() {
+            if direct.is_file() {
                 return Ok(direct);
             }
-            // Handle `target/<profile>/build/.../out/<test_exe>` layout
+            // Handle `target/<profile>/build/.../out/<test_exe>` layout.
+            // Must check `is_file()` so we never match a build directory named `twinsub-render-worker/`.
             for anc in dir.ancestors().take(6) {
                 let cand = anc.join(exe_name);
-                if cand.exists() {
+                if cand.is_file() {
                     return Ok(cand);
                 }
             }
