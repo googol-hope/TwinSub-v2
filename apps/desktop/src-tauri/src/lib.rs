@@ -53,7 +53,7 @@ mod tests {
     use super::presets_store::{PresetStore, decode_share_code, encode_share_code};
     use super::state::{
         DEMO_SUBTITLE_ASS, LoadedSubtitleEntry, PreviewFrameMeta, WorkspaceState,
-        pack_binary_preview_frame,
+        pack_binary_dirty_preview_frame, pack_binary_preview_frame,
     };
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::AtomicBool;
@@ -137,6 +137,9 @@ mod tests {
         let rgba = &packed[4 + meta_len..];
         assert_eq!(rgba.len(), 4);
         assert_eq!(rgba, &[255, 255, 255, 128]);
+
+        let packed_dirty = pack_binary_dirty_preview_frame(&meta, &[255, 255, 255, 128]).unwrap();
+        assert_eq!(packed_dirty, packed);
     }
 
     #[test]

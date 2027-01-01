@@ -44,6 +44,15 @@
 ### ADR-009：`tauri.release.conf.json` 叠加配置与 macOS Universal 交叉静态构建
 - **决策**：平时开发/单测使用干净的 `tauri.conf.json`（不强制预置 sidecar 二进制）；发布打包时叠加 `tauri.release.conf.json` 声明 `externalBin`、`resources`（自动随包分发 `LICENSE`、`THIRD-PARTY-NOTICES.md`、`LICENSES/*`）、Windows NSIS 与 macOS `11.0+`。`scripts/build-libass.py` 支持在 Apple Silicon Runner 上通过 CMake `-DCMAKE_OSX_ARCHITECTURES` + 自动生成的 Meson cross-file 交叉编译 `x86_64-apple-darwin`，再用 `lipo` 合并通用 `twinsub-render-worker`。
 
+### ADR-010：逻辑 `PlayRes` 与显示光栅化分辨率分离、SHM 脏矩形零全帧拷贝与 Release 瘦身
+- **背景**：真实商业字幕大量采用 `384×288` / `640×360` 的 `PlayRes`；直接将其作为 `libass` 输出像素尺寸会导致预览严重模糊。同时桌面端 3 块常驻高分 GPU `<canvas>` 和每帧 8.3 MB SHM 全帧堆拷贝推高了 WebView2 `gpu-process` Commit（`237.9 MB`），未 strip 的 Release `TwinSub-v2.exe` 达 `24.33 MB`。
+- **决策**：
+  - `PlayRes` 仅决定预览舞台纵横比与 ASS 逻辑坐标；`libass` 输出像素按舞台实际 CSS 尺寸 × `min(devicePixelRatio, 2)` 动态计算（常规模式边界框 `1280×720`，聚焦描边模式边界框 `1920×1080`，均取偶数且不向下截断至 `PlayRes`）。
+  - 底图改纯 CSS 渐变 / 原生 `<img>`，`before`/`after` `<canvas>` 按 `compareMode` 按需挂载，移除重型 `backdrop-blur`。
+  - `RenderWorkerSupervisor::render_frame_dirty_straight_rgba` 直接在 SHM 切片上按 `dirty_rect` 逐行反预乘提取 Straight RGBA；桌面端 `initial_slot_pixels` 降至 `1280×720` 并通过 `initial_font_index` 复用已加载的 `SystemFontIndex`（严格避免嵌套锁）。
+  - 根 `Cargo.toml` 启用 `lto = "thin"` / `codegen-units = 1` / `strip = "symbols"`，`apps/desktop/src-tauri/Cargo.toml` 额外启用 `opt-level = "s"`（保留默认 `panic = "unwind"` 与 Worker `opt-level = 3`）。
+  - 默认窗口尺寸由 `1380×860` 调整为 `1140×660`（居中，最小 `960×580`），适配 1080p@150% DPI。
+
 ---
 
 ## 二、已踩平的平台与 CI 坑（避坑速查）
@@ -68,3 +77,5 @@
 | **macOS Universal `tauri build` 找不到 sidecar** | `resource path binaries/twinsub-render-worker-aarch64-apple-darwin doesn't exist` | `tauri build --target universal-apple-darwin` 会先逐架构编译切片并校验各自 triple 后缀的 sidecar | `scripts/prepare-release-assets.py stage-sidecar --universal` 同时复制 `-aarch64-apple-darwin`、`-x86_64-apple-darwin` 并生成 `-universal-apple-darwin` |
 | **Windows 11 弹出终端错误 `0x800700e8`** | 启动 `twinsub-render-worker.exe` 时弹窗报错且无渲染画面 | 桌面端是 `windows_subsystem = "windows"`，未传 `CREATE_NO_WINDOW` 启动控制台子进程时 Win11 会拉起 Windows Terminal (ConPTY) | `supervisor.rs` 在 Windows 分支为子进程设置 `creation_flags(CREATE_NO_WINDOW)` (`0x0800_0000`) |
 | **Tauri 2 二进制 IPC 报 `DataView` TypeError** | `First argument to DataView constructor must be an ArrayBuffer` | `tauri.conf.json` 的 CSP 未放行 `connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost`，导致 WebView2 拦截自定义协议并回退到 `postMessage`（JSON `number[]`） | 在 CSP 中显式放行 Tauri 2 IPC 协议，并在前端 `parseBinaryPreviewFrame` 中兼容 `ArrayBuffer` / `Uint8Array` / `number[]` |
+| **`fonts.rs` 多字节 CJK 标签切片隐患** | 含 `{\特效}` / `{\fn微软雅黑}` 等多字节 UTF-8 时裸 `&s[..len]` 潜在 panic | `strip_prefix_ci` 与 `extract_inline_fn_tags` 未做 char 边界安全切片 | 统一改为 `.get(..n).is_some_and(|h| h.eq_ignore_ascii_case(...))` 并补充单测 |
+| **旧版 `PlayRes 384×288` 预览模糊 + 4:3 纵向裁剪** | 打开 `testsubs/` 真实字幕画面糊字、小窗口下字幕底边裁切 | `PreviewStage` 将 `playRes` 直接当作输出位图尺寸且 `stageBoxRef` 仅限制宽度未限制最大高度 | 由外层视口 `ResizeObserver` 等比计算 `boxW/boxH`，`libass` 按物理显示尺寸（上限 `1280×720` / 聚焦 `1920×1080`）光栅化 |

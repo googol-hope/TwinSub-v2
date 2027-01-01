@@ -8,7 +8,7 @@ import {
   Minimize2,
   MoveVertical,
 } from 'lucide-react';
-import { BUILTIN_BACKDROPS, drawProceduralBackdrop } from '../lib/backdrops';
+import { BUILTIN_BACKDROPS, getBackdropStyle } from '../lib/backdrops';
 import { renderPreviewFrame } from '../lib/tauriApi';
 import type {
   BackdropId,
@@ -43,6 +43,65 @@ interface PreviewStageProps {
   onRefreshFonts: () => void;
 }
 
+const NORMAL_MAX_W = 1280;
+const NORMAL_MAX_H = 720;
+const FOCUS_MAX_W = 1920;
+const FOCUS_MAX_H = 1080;
+const MAX_STAGE_CSS_W = 1024;
+const VIEWPORT_PAD_X = 32;
+const VIEWPORT_PAD_Y = 8;
+
+function toEvenDim(v: number): number {
+  const rounded = Math.round(v / 2) * 2;
+  return Math.max(64, rounded);
+}
+
+/** Fit `aspect` (w / h) inside `(maxW, maxH)` while preserving exact aspect ratio. */
+function fitAspectIntoBox(
+  aspect: number,
+  maxW: number,
+  maxH: number,
+): { w: number; h: number } {
+  if (maxW <= 0 || maxH <= 0 || aspect <= 0) return { w: 0, h: 0 };
+  if (maxW / maxH > aspect) {
+    const h = maxH;
+    const w = h * aspect;
+    return { w, h };
+  }
+  const w = maxW;
+  const h = w / aspect;
+  return { w, h };
+}
+
+/**
+ * Compute optimal rasterization resolution for libass.
+ * NOTE: PlayRes ONLY determines aspect ratio here — we never cap down to PlayRes
+ * (e.g. legacy 384x288 ASS subtitles render crisply at physical display resolution up to 960x720 / 1440x1080).
+ */
+function computeRenderSize(
+  aspect: number,
+  boxW: number,
+  boxH: number,
+  zoomFocus: boolean,
+): { width: number; height: number } {
+  if (zoomFocus) {
+    const fit = fitAspectIntoBox(aspect, FOCUS_MAX_W, FOCUS_MAX_H);
+    return { width: toEvenDim(fit.w), height: toEvenDim(fit.h) };
+  }
+  if (boxW <= 0 || boxH <= 0) {
+    const fit = fitAspectIntoBox(aspect, NORMAL_MAX_W, NORMAL_MAX_H);
+    return { width: toEvenDim(fit.w), height: toEvenDim(fit.h) };
+  }
+  const effDpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
+  const desiredW = boxW * effDpr;
+  const desiredH = boxH * effDpr;
+  const fitScale = Math.min(1, NORMAL_MAX_W / desiredW, NORMAL_MAX_H / desiredH);
+  return {
+    width: toEvenDim(desiredW * fitScale),
+    height: toEvenDim(desiredH * fitScale),
+  };
+}
+
 export function PreviewStage({
   isTauri,
   activeFile,
@@ -65,7 +124,7 @@ export function PreviewStage({
   onApplyTempFontOverride,
   onRefreshFonts,
 }: PreviewStageProps) {
-  const backdropCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageViewportRef = useRef<HTMLDivElement | null>(null);
   const afterCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const beforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
@@ -74,20 +133,28 @@ export function PreviewStage({
   const [splitPct, setSplitPct] = useState(50);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [draggingMargin, setDraggingMargin] = useState(false);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [renderSize, setRenderSize] = useState<{ width: number; height: number }>({
+    width: 1280,
+    height: 720,
+  });
   const [renderStats, setRenderStats] = useState<{
     us: number;
     microBytes: number;
     activeCount: number;
   }>({ us: 0, microBytes: 0, activeCount: 1 });
   const [missingFonts, setMissingFonts] = useState<string[]>([]);
-  const [dismissedMissing, setDismissedMissing] = useState<string>('');
   const [crashNotice, setCrashNotice] = useState<string | null>(null);
 
+  const dismissedMissingRef = useRef<string>('');
   const genCounter = useRef(0);
   const marginDragStart = useRef<{ y: number; startMargin: number } | null>(null);
+  const resizeDebounceRef = useRef<number | null>(null);
+  const lastAspectFocusRef = useRef<string>('');
 
   const canvasW = activeFile?.playRes.effectiveX || 1920;
   const canvasH = activeFile?.playRes.effectiveY || 1080;
+  const aspect = canvasW / Math.max(1, canvasH);
 
   const events = activeFile?.events ?? [];
   const currentIdx = Math.max(
@@ -96,36 +163,71 @@ export function PreviewStage({
   );
   const currentEvent = events[currentIdx] ?? null;
 
-  // Draw backdrop canvas whenever backdrop changes
+  // Observe viewport container & DPR changes to size stage box without vertical clipping
   useEffect(() => {
-    const cvs = backdropCanvasRef.current;
-    if (!cvs) return;
-    cvs.width = 1280;
-    cvs.height = 720;
-    const ctx = cvs.getContext('2d');
-    if (!ctx) return;
+    const el = stageViewportRef.current;
+    if (!el) return;
 
-    if (backdropId === 'custom' && customBackdropUrl) {
-      const img = new Image();
-      img.onload = () => {
-        ctx.clearRect(0, 0, cvs.width, cvs.height);
-        const scale = Math.max(cvs.width / img.width, cvs.height / img.height);
-        const dw = img.width * scale;
-        const dh = img.height * scale;
-        ctx.drawImage(img, (cvs.width - dw) / 2, (cvs.height - dh) / 2, dw, dh);
-      };
-      img.src = customBackdropUrl;
-    } else {
-      drawProceduralBackdrop(
-        ctx,
-        cvs.width,
-        cvs.height,
-        backdropId === 'custom' ? 'midnight' : backdropId,
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const availW = Math.max(0, Math.min(MAX_STAGE_CSS_W, Math.floor(rect.width - VIEWPORT_PAD_X)));
+      const availH = Math.max(0, Math.floor(rect.height - VIEWPORT_PAD_Y));
+      setViewportSize((prev) =>
+        Math.abs(prev.w - availW) < 1 && Math.abs(prev.h - availH) < 1
+          ? prev
+          : { w: availW, h: availH },
       );
-    }
-  }, [backdropId, customBackdropUrl]);
+    };
 
-  // Paint binary dirty-rect straight RGBA onto target overlay canvas
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+
+  const fittedStage = fitAspectIntoBox(aspect, viewportSize.w, viewportSize.h);
+  const boxW = Math.floor(fittedStage.w);
+  const boxH = Math.floor(fittedStage.h);
+
+  // Compute crisp libass render size (immediate on PlayRes / zoomFocus change, debounced on resize)
+  useEffect(() => {
+    const key = `${canvasW}x${canvasH}:${zoomFocus}`;
+    const immediate = lastAspectFocusRef.current !== key;
+    lastAspectFocusRef.current = key;
+
+    const apply = () => {
+      const next = computeRenderSize(aspect, boxW, boxH, zoomFocus);
+      setRenderSize((prev) =>
+        Math.abs(prev.width - next.width) < 2 && Math.abs(prev.height - next.height) < 2
+          ? prev
+          : next,
+      );
+    };
+
+    if (resizeDebounceRef.current) {
+      window.clearTimeout(resizeDebounceRef.current);
+      resizeDebounceRef.current = null;
+    }
+
+    if (immediate) {
+      apply();
+    } else {
+      resizeDebounceRef.current = window.setTimeout(apply, 80);
+    }
+
+    return () => {
+      if (resizeDebounceRef.current) {
+        window.clearTimeout(resizeDebounceRef.current);
+        resizeDebounceRef.current = null;
+      }
+    };
+  }, [aspect, canvasW, canvasH, boxW, boxH, zoomFocus]);
+
+  // Paint binary dirty-rect straight RGBA onto target overlay canvas without extra copy when aligned
   const paintOverlay = useCallback(
     (
       cvs: HTMLCanvasElement | null,
@@ -145,63 +247,102 @@ export function PreviewStage({
       const ctx = cvs.getContext('2d');
       if (!ctx) return;
       ctx.clearRect(0, 0, w, h);
-      if (dw > 0 && dh > 0 && rgba.length >= dw * dh * 4) {
-        const view = rgba.subarray(0, dw * dh * 4);
-        const copy = new Uint8ClampedArray(view.length);
-        copy.set(view);
-        const imgData = new ImageData(copy, dw, dh);
+      const expected = dw * dh * 4;
+      if (dw > 0 && dh > 0 && rgba.length >= expected) {
+        let imgData: ImageData;
+        if (rgba.length === expected && rgba.buffer instanceof ArrayBuffer) {
+          imgData = new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, dw, dh);
+        } else {
+          const copy = new Uint8ClampedArray(expected);
+          copy.set(rgba.subarray(0, expected));
+          imgData = new ImageData(copy, dw, dh);
+        }
         ctx.putImageData(imgData, dx, dy);
       }
     },
     [],
   );
 
-  // Trigger real libass Micro-ASS preview frame (coalesced via rAF + Generation Guard)
+  // Unified single rAF render pipeline (prevents after/before generation races in split mode)
   useEffect(() => {
     if (!isTauri || !activeFile || !currentEvent) return;
     let cancelled = false;
     const rafId = window.requestAnimationFrame(async () => {
-      const myGen = ++genCounter.current;
       try {
-        const afterRes = await renderPreviewFrame({
-          generation: myGen,
-          fileId: activeFile.id,
-          eventId: currentEvent.id,
-          variant: 'after',
-          width: canvasW,
-          height: canvasH,
-          preset,
-          selectedStyles: activeScope.selectedStyles,
-          excludedEvents: activeScope.excludedEvents,
-          orderOverrides: activeScope.orderOverrides,
-          mode: activeScope.mode,
-          refreshFonts: false,
-        });
-        if (cancelled || afterRes.meta.generation < genCounter.current) return;
+        if (compareMode !== 'before') {
+          const afterGen = ++genCounter.current;
+          const afterRes = await renderPreviewFrame({
+            generation: afterGen,
+            fileId: activeFile.id,
+            eventId: currentEvent.id,
+            variant: 'after',
+            width: renderSize.width,
+            height: renderSize.height,
+            preset,
+            selectedStyles: activeScope.selectedStyles,
+            excludedEvents: activeScope.excludedEvents,
+            orderOverrides: activeScope.orderOverrides,
+            mode: activeScope.mode,
+            refreshFonts: false,
+          });
+          if (cancelled || afterRes.meta.generation < genCounter.current) return;
 
-        paintOverlay(
-          afterCanvasRef.current,
-          afterRes.meta.canvasWidth,
-          afterRes.meta.canvasHeight,
-          afterRes.meta.dirtyX,
-          afterRes.meta.dirtyY,
-          afterRes.meta.dirtyWidth,
-          afterRes.meta.dirtyHeight,
-          afterRes.rgba,
-        );
-        setRenderStats({
-          us: afterRes.meta.renderTimeUs,
-          microBytes: afterRes.meta.microAssBytes,
-          activeCount: afterRes.meta.activeCount,
-        });
-        const mfKey = afterRes.meta.missingFonts.join('|');
-        if (mfKey !== dismissedMissing) {
-          setMissingFonts(afterRes.meta.missingFonts);
+          paintOverlay(
+            afterCanvasRef.current,
+            afterRes.meta.canvasWidth,
+            afterRes.meta.canvasHeight,
+            afterRes.meta.dirtyX,
+            afterRes.meta.dirtyY,
+            afterRes.meta.dirtyWidth,
+            afterRes.meta.dirtyHeight,
+            afterRes.rgba,
+          );
+          setRenderStats({
+            us: afterRes.meta.renderTimeUs,
+            microBytes: afterRes.meta.microAssBytes,
+            activeCount: afterRes.meta.activeCount,
+          });
+          const mfKey = afterRes.meta.missingFonts.join('|');
+          if (mfKey !== dismissedMissingRef.current) {
+            setMissingFonts(afterRes.meta.missingFonts);
+          }
+          if (afterRes.meta.recoveredFromCrash) {
+            setCrashNotice(
+              '检测到异常渲染数据，渲染子进程已自动隔离重启，主界面与编辑状态 100% 安全。',
+            );
+          } else {
+            setCrashNotice(null);
+          }
         }
-        if (afterRes.meta.recoveredFromCrash) {
-          setCrashNotice('检测到异常渲染数据，渲染子进程已自动隔离重启，主界面与编辑状态 100% 安全。');
-        } else {
-          setCrashNotice(null);
+
+        if (compareMode !== 'after' && !cancelled) {
+          const beforeGen = ++genCounter.current;
+          const beforeRes = await renderPreviewFrame({
+            generation: beforeGen,
+            fileId: activeFile.id,
+            eventId: currentEvent.id,
+            variant: 'before',
+            width: renderSize.width,
+            height: renderSize.height,
+            preset,
+            selectedStyles: activeScope.selectedStyles,
+            excludedEvents: activeScope.excludedEvents,
+            orderOverrides: activeScope.orderOverrides,
+            mode: activeScope.mode,
+            refreshFonts: false,
+          });
+          if (cancelled || beforeRes.meta.generation < genCounter.current) return;
+
+          paintOverlay(
+            beforeCanvasRef.current,
+            beforeRes.meta.canvasWidth,
+            beforeRes.meta.canvasHeight,
+            beforeRes.meta.dirtyX,
+            beforeRes.meta.dirtyY,
+            beforeRes.meta.dirtyWidth,
+            beforeRes.meta.dirtyHeight,
+            beforeRes.rgba,
+          );
         }
       } catch (err) {
         const msg = String(err);
@@ -219,51 +360,13 @@ export function PreviewStage({
     isTauri,
     activeFile,
     currentEvent,
-    canvasW,
-    canvasH,
+    compareMode,
+    renderSize.width,
+    renderSize.height,
     preset,
     activeScope,
-    dismissedMissing,
     paintOverlay,
   ]);
-
-  // Fetch Before frame when compareMode uses it
-  useEffect(() => {
-    if (!isTauri || !activeFile || !currentEvent || compareMode === 'after') return;
-    let cancelled = false;
-    const myGen = ++genCounter.current;
-    renderPreviewFrame({
-      generation: myGen,
-      fileId: activeFile.id,
-      eventId: currentEvent.id,
-      variant: 'before',
-      width: canvasW,
-      height: canvasH,
-      preset,
-      selectedStyles: activeScope.selectedStyles,
-      excludedEvents: activeScope.excludedEvents,
-      orderOverrides: activeScope.orderOverrides,
-      mode: activeScope.mode,
-      refreshFonts: false,
-    })
-      .then((res) => {
-        if (cancelled) return;
-        paintOverlay(
-          beforeCanvasRef.current,
-          res.meta.canvasWidth,
-          res.meta.canvasHeight,
-          res.meta.dirtyX,
-          res.meta.dirtyY,
-          res.meta.dirtyWidth,
-          res.meta.dirtyHeight,
-          res.rgba,
-        );
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [isTauri, activeFile, currentEvent, compareMode, canvasW, canvasH, preset, activeScope, paintOverlay]);
 
   // Global mouse listeners for Split Bar and Direct Margin Drag
   useEffect(() => {
@@ -277,7 +380,10 @@ export function PreviewStage({
       } else if (draggingMargin && marginDragStart.current) {
         const scaleY = preset.referenceCanvas.height / Math.max(1, box.height);
         const deltaPx = (marginDragStart.current.y - e.clientY) * scaleY;
-        const nextVal = Math.max(0, Math.min(400, Math.round(marginDragStart.current.startMargin + deltaPx)));
+        const nextVal = Math.max(
+          0,
+          Math.min(400, Math.round(marginDragStart.current.startMargin + deltaPx)),
+        );
         onUpdateMarginBottom(nextVal, false);
       }
     };
@@ -316,8 +422,8 @@ export function PreviewStage({
       style={{ backgroundColor: 'var(--bg-app)' }}
     >
       {/* Stage Top Toolbar */}
-      <div className="flex items-center justify-between px-4 py-2 shrink-0">
-        <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 px-4 py-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5">
           {BUILTIN_BACKDROPS.map((b) => (
             <button
               key={b.id}
@@ -371,9 +477,10 @@ export function PreviewStage({
         </button>
       </div>
 
-      {/* Hero Preview Canvas */}
+      {/* Hero Preview Viewport */}
       <div
-        className="relative flex flex-1 items-center justify-center overflow-hidden px-4 pb-2"
+        ref={stageViewportRef}
+        className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden px-4 pb-2"
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
@@ -393,47 +500,66 @@ export function PreviewStage({
               startMargin: preset.layout.marginBottom,
             };
           }}
-          className="relative w-full max-w-5xl overflow-hidden rounded-xl border shadow-2xl select-none"
-          style={{
-            aspectRatio: `${canvasW} / ${canvasH}`,
-            borderColor: 'var(--border-strong)',
-            cursor: draggingMargin ? 'ns-resize' : 'grab',
-            transform: zoomFocus ? 'scale(1.65) translateY(-18%)' : 'none',
-            transition: draggingMargin ? 'none' : 'transform 220ms cubic-bezier(0.22,1,0.36,1)',
-          }}
+          className="relative overflow-hidden rounded-xl border shadow-2xl select-none"
+          style={
+            boxW > 0 && boxH > 0
+              ? {
+                  width: boxW,
+                  height: boxH,
+                  borderColor: 'var(--border-strong)',
+                  cursor: draggingMargin ? 'ns-resize' : 'grab',
+                  transform: zoomFocus ? 'scale(1.65) translateY(-18%)' : 'none',
+                  transition: draggingMargin
+                    ? 'none'
+                    : 'transform 220ms cubic-bezier(0.22,1,0.36,1)',
+                }
+              : {
+                  width: '100%',
+                  maxWidth: MAX_STAGE_CSS_W,
+                  aspectRatio: `${canvasW} / ${canvasH}`,
+                  borderColor: 'var(--border-strong)',
+                  cursor: draggingMargin ? 'ns-resize' : 'grab',
+                }
+          }
           title="上下拖动可实时调整字幕底边距 (marginBottom)"
         >
-          {/* Backdrop */}
-          <canvas
-            ref={backdropCanvasRef}
-            className="absolute inset-0 h-full w-full object-cover"
-          />
+          {/* Backdrop: pure CSS or native <img> (zero GPU canvas allocation) */}
+          {backdropId === 'custom' && customBackdropUrl ? (
+            <img
+              src={customBackdropUrl}
+              alt=""
+              draggable={false}
+              className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+            />
+          ) : (
+            <div
+              className="pointer-events-none absolute inset-0 h-full w-full"
+              style={getBackdropStyle(backdropId === 'custom' ? 'midnight' : backdropId)}
+            />
+          )}
 
-          {/* Before layer */}
-          <canvas
-            ref={beforeCanvasRef}
-            className="pointer-events-none absolute inset-0 h-full w-full"
-            style={{
-              opacity: compareMode === 'after' ? 0 : 1,
-              clipPath:
-                compareMode === 'split'
-                  ? `inset(0 ${100 - splitPct}% 0 0)`
-                  : undefined,
-            }}
-          />
+          {/* Before layer (mounted only when needed) */}
+          {compareMode !== 'after' && (
+            <canvas
+              ref={beforeCanvasRef}
+              className="pointer-events-none absolute inset-0 h-full w-full"
+              style={{
+                clipPath:
+                  compareMode === 'split' ? `inset(0 ${100 - splitPct}% 0 0)` : undefined,
+              }}
+            />
+          )}
 
-          {/* After layer */}
-          <canvas
-            ref={afterCanvasRef}
-            className="pointer-events-none absolute inset-0 h-full w-full"
-            style={{
-              opacity: compareMode === 'before' ? 0 : 1,
-              clipPath:
-                compareMode === 'split'
-                  ? `inset(0 0 0 ${splitPct}%)`
-                  : undefined,
-            }}
-          />
+          {/* After layer (mounted only when needed) */}
+          {compareMode !== 'before' && (
+            <canvas
+              ref={afterCanvasRef}
+              className="pointer-events-none absolute inset-0 h-full w-full"
+              style={{
+                clipPath: compareMode === 'split' ? `inset(0 0 0 ${splitPct}%)` : undefined,
+              }}
+            />
+          )}
 
           {/* Browser-only preview fallback label (when opened outside Tauri) */}
           {!isTauri && currentEvent && (
@@ -502,10 +628,10 @@ export function PreviewStage({
               <div className="absolute top-1/2 left-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-amber-400 text-[10px] font-bold text-slate-950 shadow-lg">
                 ⇆
               </div>
-              <span className="pointer-events-none absolute top-3 -left-12 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-white backdrop-blur">
+              <span className="pointer-events-none absolute top-3 -left-12 rounded bg-black/80 px-1.5 py-0.5 text-[10px] text-white">
                 原字幕
               </span>
-              <span className="pointer-events-none absolute top-3 left-3 rounded bg-amber-500/85 px-1.5 py-0.5 text-[10px] font-semibold text-slate-950 backdrop-blur">
+              <span className="pointer-events-none absolute top-3 left-3 rounded bg-amber-500/95 px-1.5 py-0.5 text-[10px] font-semibold text-slate-950">
                 新样式
               </span>
             </div>
@@ -518,14 +644,14 @@ export function PreviewStage({
             onApplyTempOverride={onApplyTempFontOverride}
             onRefreshFonts={onRefreshFonts}
             onDismiss={() => {
-              setDismissedMissing(missingFonts.join('|'));
+              dismissedMissingRef.current = missingFonts.join('|');
               setMissingFonts([]);
             }}
           />
 
           {/* Worker isolation recovery banner */}
           {crashNotice && (
-            <div className="absolute left-3 top-3 z-20 max-w-sm rounded-lg border border-sky-400/40 bg-slate-950/85 px-3 py-2 text-[11px] text-sky-200 backdrop-blur">
+            <div className="absolute left-3 top-3 z-20 max-w-sm rounded-lg border border-sky-400/40 bg-slate-950/92 px-3 py-2 text-[11px] text-sky-200">
               {crashNotice}
             </div>
           )}
@@ -579,9 +705,10 @@ export function PreviewStage({
                 backgroundColor: 'var(--bg-input)',
                 color: 'var(--text-muted)',
               }}
-              title="libass 独立渲染子进程单帧耗时与 Micro-ASS 体积"
+              title={`libass 独立渲染子进程单帧耗时 · 渲染分辨率 ${renderSize.width}×${renderSize.height} · Micro-ASS 体积`}
             >
-              {(renderStats.us / 1000).toFixed(2)} ms · {renderStats.microBytes} B
+              {(renderStats.us / 1000).toFixed(2)} ms · {renderSize.width}×{renderSize.height} ·{' '}
+              {renderStats.microBytes} B
             </span>
           )}
 

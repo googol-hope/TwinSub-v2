@@ -11,6 +11,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::fonts::{SystemFontIndex, extract_requested_fonts_from_ass};
+use crate::png_export::unpremultiply_rgba_pixel;
 use crate::protocol::{
     HostMessage, MAX_CANVAS_PIXELS, NUM_SHM_SLOTS, Rect, WorkerMessage, decode_worker_message,
     encode_host_message, read_frame, write_frame,
@@ -50,6 +51,7 @@ pub struct WorkerConfig {
     pub watchdog_timeout: Duration,
     pub initial_slot_pixels: usize,
     pub allow_test_hooks: bool,
+    pub initial_font_index: Option<SystemFontIndex>,
 }
 
 impl Default for WorkerConfig {
@@ -59,6 +61,7 @@ impl Default for WorkerConfig {
             watchdog_timeout: Duration::from_millis(2000),
             initial_slot_pixels: 1920 * 1080,
             allow_test_hooks: false,
+            initial_font_index: None,
         }
     }
 }
@@ -83,6 +86,21 @@ pub struct RenderedFrame {
     pub render_time_us: u64,
     /// Premultiplied RGBA bytes (`width * height * 4`).
     pub rgba_premultiplied: Vec<u8>,
+    pub missing_fonts: Vec<String>,
+    pub warnings: Vec<String>,
+    pub recovered_from_crash: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedDirtyFrame {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub dirty_rect: Option<Rect>,
+    pub changed: bool,
+    pub render_time_us: u64,
+    /// Unpremultiplied straight RGBA bytes covering ONLY `dirty_rect` (`dirty.width * dirty.height * 4`).
+    pub dirty_straight_rgba: Vec<u8>,
     pub missing_fonts: Vec<String>,
     pub warnings: Vec<String>,
     pub recovered_from_crash: bool,
@@ -163,14 +181,18 @@ pub struct RenderWorkerSupervisor {
 }
 
 impl RenderWorkerSupervisor {
-    pub fn new(config: WorkerConfig) -> Result<Self, RenderClientError> {
+    pub fn new(mut config: WorkerConfig) -> Result<Self, RenderClientError> {
+        let font_index = config
+            .initial_font_index
+            .take()
+            .unwrap_or_else(SystemFontIndex::load_system);
         let mut sup = Self {
             config,
             worker: None,
             latest_generation: Arc::new(AtomicU64::new(0)),
             next_slot: 0,
             crash_timestamps: VecDeque::new(),
-            font_index: SystemFontIndex::load_system(),
+            font_index,
         };
         let initial_bytes = sup.config.initial_slot_pixels.max(64 * 64) * 4;
         sup.ensure_worker_with_capacity(initial_bytes)?;
@@ -191,6 +213,10 @@ impl RenderWorkerSupervisor {
 
     pub fn font_index(&self) -> &SystemFontIndex {
         &self.font_index
+    }
+
+    pub fn set_font_index(&mut self, index: SystemFontIndex) {
+        self.font_index = index;
     }
 
     pub fn refresh_font_index(&mut self) {
@@ -227,6 +253,50 @@ impl RenderWorkerSupervisor {
         generation: u64,
         req: &RenderFrameRequest,
     ) -> Result<RenderedFrame, RenderClientError> {
+        self.render_frame_with_extractor(generation, req, |slice, meta| RenderedFrame {
+            generation: meta.generation,
+            width: meta.width,
+            height: meta.height,
+            dirty_rect: meta.dirty_rect,
+            changed: meta.changed,
+            render_time_us: meta.render_time_us,
+            rgba_premultiplied: slice.to_vec(),
+            missing_fonts: meta.missing_fonts,
+            warnings: meta.warnings,
+            recovered_from_crash: meta.recovered_from_crash,
+        })
+    }
+
+    /// Render a frame and extract ONLY `dirty_rect` directly from shared memory as straight RGBA,
+    /// avoiding a full-frame heap allocation and copy on every preview frame.
+    pub fn render_frame_dirty_straight_rgba(
+        &mut self,
+        generation: u64,
+        req: &RenderFrameRequest,
+    ) -> Result<RenderedDirtyFrame, RenderClientError> {
+        self.render_frame_with_extractor(generation, req, |slice, meta| {
+            let dirty_straight_rgba = extract_dirty_straight_rgba(slice, meta.width, meta.height, meta.dirty_rect);
+            RenderedDirtyFrame {
+                generation: meta.generation,
+                width: meta.width,
+                height: meta.height,
+                dirty_rect: meta.dirty_rect,
+                changed: meta.changed,
+                render_time_us: meta.render_time_us,
+                dirty_straight_rgba,
+                missing_fonts: meta.missing_fonts,
+                warnings: meta.warnings,
+                recovered_from_crash: meta.recovered_from_crash,
+            }
+        })
+    }
+
+    fn render_frame_with_extractor<T>(
+        &mut self,
+        generation: u64,
+        req: &RenderFrameRequest,
+        extract: impl FnOnce(&[u8], FrameExtractMeta) -> T,
+    ) -> Result<T, RenderClientError> {
         if generation < self.latest_generation.load(Ordering::SeqCst) {
             return Err(RenderClientError::Superseded(generation));
         }
@@ -287,18 +357,20 @@ impl RenderWorkerSupervisor {
                     let worker = self.worker.as_ref().unwrap();
                     let byte_len = width as usize * height as usize * 4;
                     let slice = worker.shm.slot_slice(resp_slot, byte_len)?;
-                    return Ok(RenderedFrame {
-                        generation: resp_gen,
-                        width,
-                        height,
-                        dirty_rect,
-                        changed,
-                        render_time_us,
-                        rgba_premultiplied: slice.to_vec(),
-                        missing_fonts,
-                        warnings,
-                        recovered_from_crash: recovered,
-                    });
+                    return Ok(extract(
+                        slice,
+                        FrameExtractMeta {
+                            generation: resp_gen,
+                            width,
+                            height,
+                            dirty_rect,
+                            changed,
+                            render_time_us,
+                            missing_fonts,
+                            warnings,
+                            recovered_from_crash: recovered,
+                        },
+                    ));
                 }
                 Ok(WorkerMessage::Error {
                     generation: _,
@@ -574,6 +646,59 @@ impl Drop for RenderWorkerSupervisor {
             }
         }
     }
+}
+
+struct FrameExtractMeta {
+    generation: u64,
+    width: u32,
+    height: u32,
+    dirty_rect: Option<Rect>,
+    changed: bool,
+    render_time_us: u64,
+    missing_fonts: Vec<String>,
+    warnings: Vec<String>,
+    recovered_from_crash: bool,
+}
+
+fn extract_dirty_straight_rgba(
+    premul_rgba: &[u8],
+    full_w: u32,
+    full_h: u32,
+    dirty: Option<Rect>,
+) -> Vec<u8> {
+    let Some(rect) = dirty.filter(|r| !r.is_empty()) else {
+        return Vec::new();
+    };
+    let rw = rect.width as usize;
+    let rh = rect.height as usize;
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let fw = full_w as usize;
+    let fh = full_h as usize;
+    let full_stride = fw * 4;
+
+    let mut out = Vec::with_capacity(rw.saturating_mul(rh).saturating_mul(4));
+    for dy in 0..rh {
+        let y = y0.saturating_add(dy);
+        if y >= fh || x0 >= fw {
+            out.resize(out.len() + rw * 4, 0);
+            continue;
+        }
+        let valid_w = rw.min(fw - x0);
+        let row_start = y * full_stride + x0 * 4;
+        let row_end = row_start + valid_w * 4;
+        if row_end <= premul_rgba.len() {
+            for px in premul_rgba[row_start..row_end].chunks_exact(4) {
+                out.extend_from_slice(&unpremultiply_rgba_pixel(px[0], px[1], px[2], px[3]));
+            }
+            if valid_w < rw {
+                out.resize(out.len() + (rw - valid_w) * 4, 0);
+            }
+        } else {
+            out.resize(out.len() + rw * 4, 0);
+        }
+    }
+    out
 }
 
 fn resolve_worker_binary(explicit: Option<&std::path::Path>) -> Result<PathBuf, RenderClientError> {

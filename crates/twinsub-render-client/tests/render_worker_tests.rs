@@ -443,3 +443,94 @@ fn local_testsubs_micro_ass_vs_full_ass_pixel_exact_parity() {
         }
     }
 }
+
+#[test]
+fn dirty_straight_rgba_matches_full_frame_unpremultiplied_pixels() {
+    let mut sup = RenderWorkerSupervisor::new(WorkerConfig {
+        initial_slot_pixels: 1280 * 720,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let cases = [
+        (
+            "384x288 PlayRes rendered at 960x720 (apple-frosted-box)",
+            "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 384
+PlayResY: 288
+ScaledBorderAndShadow: no
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Microsoft YaHei,18,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,5,5,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,有些光穿越一万年\\NSome light travels far
+",
+            960u32,
+            720u32,
+            "apple-frosted-box",
+        ),
+        (
+            "1920x1080 rendered at 1280x720 (netflix-cinema)",
+            "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Microsoft YaHei,52,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2.2,1.5,2,72,72,52,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,你好，世界！\\NHello, TwinSub v2!
+",
+            1280u32,
+            720u32,
+            "netflix-cinema",
+        ),
+    ];
+
+    let presets = builtin_presets();
+    for (label, ass, w, h, preset_id) in cases {
+        let doc = parse_subtitle_bytes(ass.as_bytes(), Some(Path::new("dirty.ass")), None).unwrap();
+        let preset = presets.iter().find(|p| p.id == preset_id).unwrap();
+        let micro = build_micro_ass_for_event(&doc, 1, preset, &ConvertOptions::default()).unwrap();
+        let req = RenderFrameRequest {
+            width: w,
+            height: h,
+            timestamp_ms: 2000,
+            ass_utf8: micro.ass_text.into_bytes(),
+            refresh_fonts: false,
+            crop_rect: None,
+        };
+
+        let full = sup.render_frame(&req).unwrap();
+        let generation = sup.reserve_generation();
+        let dirty_frame = sup.render_frame_dirty_straight_rgba(generation, &req).unwrap();
+
+        assert_eq!(full.dirty_rect, dirty_frame.dirty_rect, "{label}: dirty_rect mismatch");
+        let rect = dirty_frame.dirty_rect.expect("expected non-empty dirty rect");
+        let mut expected = Vec::with_capacity(rect.width as usize * rect.height as usize * 4);
+        let stride = full.width as usize * 4;
+        for dy in 0..rect.height as usize {
+            let start = (rect.y as usize + dy) * stride + rect.x as usize * 4;
+            let end = start + rect.width as usize * 4;
+            for px in full.rgba_premultiplied[start..end].chunks_exact(4) {
+                expected.extend_from_slice(&twinsub_render_client::unpremultiply_rgba_pixel(
+                    px[0], px[1], px[2], px[3],
+                ));
+            }
+        }
+        assert_eq!(
+            dirty_frame.dirty_straight_rgba, expected,
+            "{label}: dirty straight RGBA mismatch"
+        );
+    }
+}

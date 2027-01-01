@@ -13,10 +13,11 @@
     "windows": [
       {
         "title": "TwinSub v2 — 双语字幕样式工坊",
-        "width": 1380,
-        "height": 860,
-        "minWidth": 1080,
-        "minHeight": 700,
+        "width": 1140,
+        "height": 660,
+        "minWidth": 960,
+        "minHeight": 580,
+        "center": true,
         "resizable": true,
         "dragDropEnabled": true
       }

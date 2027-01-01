@@ -98,7 +98,7 @@ export function MkvTrackModal({ mkvPath, onClose, onExtracted, onNotify }: MkvTr
       : 0;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/72 p-4">
       <div
         className="flex w-full max-w-xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{

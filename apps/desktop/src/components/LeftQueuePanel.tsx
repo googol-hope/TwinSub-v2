@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -34,7 +34,7 @@ interface LeftQueuePanelProps {
   width: number;
 }
 
-export function LeftQueuePanel({
+export const LeftQueuePanel = memo(function LeftQueuePanel({
   files,
   activeFile,
   activeScope,
@@ -176,6 +176,8 @@ export function LeftQueuePanel({
               style={{
                 backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
                 borderColor: active ? 'rgba(245, 158, 11, 0.35)' : 'transparent',
+                contentVisibility: 'auto',
+                containIntrinsicSize: 'auto 56px',
               }}
             >
               <FileText
@@ -390,4 +392,4 @@ export function LeftQueuePanel({
       )}
     </aside>
   );
-}
+});

@@ -2,9 +2,11 @@
 
 > 本文件用于在多个会话间快速同步项目当前状态，每次里程碑完成后更新。
 
-- **当前阶段**：M1 / M2 / M3 / M4 / M5 工程与本地验收全部完成 🎉
-- **最新基线提交**：`af43928`（M5 提交前）
-- **GitHub Actions CI**：**[Run #53145160826](https://github.com/googol-hope/TwinSub-v2/actions/runs/53145160826) — 4 / 4 ALL GREEN ✅**
+- **当前阶段**：M1 / M2 / M3 / M4 / M5 工程、性能优化与清晰度/窗口修复全部完成 🎉
+- **最新基线提交**：`8873663`（本轮优化前基线；待推送本轮优化提交）
+- **GitHub Actions CI**：
+  - 上一轮 CI **[Run #53147616385](https://github.com/googol-hope/TwinSub-v2/actions/runs/53147616385) — 5 / 5 ALL GREEN ✅**
+  - 上一轮 Release 试打包 **[Run #53152361181](https://github.com/googol-hope/TwinSub-v2/actions/runs/53152361181) — 5 / 5 ALL GREEN ✅**
   - `windows-latest`（`x86_64-pc-windows-msvc` + 静态 `libass 0.17.5` + DirectWrite + Debug/Tests/Release）：**SUCCESS**
   - `macos-latest`（`aarch64-apple-darwin` + 静态 `libass 0.17.5` + CoreText + Debug/Tests/Release）：**SUCCESS**
   - `ubuntu-latest`（`x86_64-unknown-linux-gnu` + 静态 `libass 0.17.5` + Fontconfig + Debug/Tests/Release）：**SUCCESS**
@@ -83,6 +85,36 @@
 - **双文件合轨向导 (`DualMergeModal`)**：复用 `merge_dual_files`（150ms 容差 / ≥60% 重叠率、1-to-N 保持原轴、孤立条目告警），支持一键互换中/英角色、配对抽样预览、同时拖入 2 份字幕时弹出快捷合轨提示条
 - **流式有界并发批导出 (`BatchExportModal` + `batch_export.rs`)**：`min(4, num_cpus)` 有界工作池，逐文件 `load → convert → atomic_write_non_overwriting → drop(doc)`，自动排除演示字幕，支持原目录/指定目录（保留相对子目录结构）、实时进度条、优雅停止（等待当前原子写入安全完成，零 `.tmp` 残留）与可筛选诊断报告面板
 - **验收**：根 Workspace Release **22 / 22 通过**（`core` 13 / `mkv` 1 / `render-client` 6 [`0.27 ms/帧`] / `cli` 2），桌面端 `src-tauri` **6 / 6 通过**，前端 `tsc --noEmit && vite build`（**104.10 KB gzip**，0 错误）
+
+---
+
+## 体验修复与性能优化实测对比（Windows 11 Release 便携版）
+
+### 已修复体验问题
+- **真实字幕预览模糊 + 4:3 画布纵向裁剪**：`testsubs/` 中 4/5 样本 `PlayRes` 为 `384×288`（另 1 份 `640×360`），此前直接以 `PlayRes` 光栅化再被 CSS 放大 2.5×–6×；现已将 `PlayRes` 严格仅用于纵横比约束，由 `ResizeObserver` 按实际显示物理像素（常规上限 `1280×720`，4:3 最高 `960×720`；聚焦描边模式上限 `1920×1080`，4:3 最高 `1440×1080`）交给 `libass` 矢量锐利渲染，并完整适配舞台容器防纵向裁剪。
+- **默认窗口过大**：`tauri.conf.json` 默认窗口由 `1380×860`（最小 `1080×700`）调整为 **`1140×660`**（居中显示，最小 `960×580`），兼容 1080p@150% 可用区不超屏；左栏收窄至 `236px`、右栏收窄至 `300px`，释放更多中央预览舞台空间。
+
+### 核心性能优化前后对比
+
+| 指标 | 优化前基线 | 优化后实测 | 变化 |
+| --- | --- | --- | --- |
+| **静置 CPU（8 个业务进程）** | `0.0%` | **`0.0%`** | 持平 |
+| **WorkingSetPrivate（真实物理内存）** | `102.6 MB` | **`100.4 MB`**（含 `conhost` `101.9 MB`） | `-2.2 MB (-2.1%)` |
+| **PrivateBytes（整套 Commit）** | `353.3 MB` | **`242.7 MB`**（含 `conhost` `245.7 MB`） | **`-110.6 MB (-31.3%)`** |
+| **`msedgewebview2 (gpu-process)` Commit** | `237.9 MB` | **`127.0 MB`** | **`-110.9 MB (-46.6%)`** |
+| **`TwinSub-v2.exe` 体积** | `24.33 MB` | **`6.13 MB`** | **`-18.20 MB (-74.8%)`** |
+| **`twinsub-render-worker.exe` 体积** | `5.31 MB` | **`3.17 MB`** | **`-2.14 MB (-40.3%)`** |
+| **`twinsub.exe` CLI 体积** | `5.15 MB` | **`2.40 MB`** | **`-2.75 MB (-53.4%)`** |
+| **Windows 便携版 ZIP** | `10.78 MB` | **`5.17 MB`** | **`-5.61 MB (-52.0%)`** |
+| **1080p Micro-ASS 单帧延迟（空载）** | `0.28–0.35 ms` | **`0.35 ms (348 µs)`** | 持平 |
+
+### 主要落地项
+- **优化 1**：4 套内置电影底图改纯 CSS 渐变、自定义底图改 `<img>`（卸除 `backdropCanvasRef`），`before/after` `<canvas>` 按需挂载（默认 `after` 模式仅 1 块 GPU `<canvas>`），动态预览分辨率（常规 `<= 1280×720` / 聚焦 `<= 1920×1080`），移除重型 `backdrop-blur`，消除 `paintOverlay` 对齐时的二次 `Uint8ClampedArray` 拷贝，并合并 `after/before` 为单 `rAF` 顺序管线消除 `split` 竞态。
+- **优化 2**：`RenderWorkerSupervisor::render_frame_dirty_straight_rgba` 直接从 SHM 切片按脏矩形逐行反预乘提取 Straight RGBA（消除 60fps 下 1080p 全帧 8.3 MB 堆分配抖动）；桌面端初始 `initial_slot_pixels` 设为 `1280×720`。
+- **优化 3**：`SystemFontIndex` 支持 `Clone` 并通过 `WorkerConfig.initial_font_index` 注入复用，`refresh_system_fonts` 同步刷新 Worker 侧索引；顺手修复 `fonts.rs` 两处 UTF-8 边界切片隐患并补单测。
+- **优化 4**：根 `Cargo.toml` 与 `apps/desktop/src-tauri/Cargo.toml` 启用 `lto = "thin"` / `codegen-units = 1` / `strip = "symbols"`（宿主端 `opt-level = "s"`，保持 `panic = "unwind"` 与 Worker `opt-level = 3`）。
+- **优化 5**：稳定 `useWorkspace` 中 `activeFile` / `effectivePreviewPreset` / `EMPTY_SCOPE` 引用与 `App.tsx` 回调，防止非样式状态变更触发冗余渲染；`FontPicker` 收起时不筛选不渲染；`LeftQueuePanel` 使用 `memo` + `contentVisibility: 'auto'`。
+- **最新自动化测试汇总**：根 Workspace Release **26 / 26**（`core` 14 / `mkv` 1 / `render-client` 2 单测 + 7 集成 / `cli` 2）+ 真实 `testsubs/` 回归 **5 / 5 PASS** + `--ignored` 真实像素一致性 **10 / 10 EXACT** + 桌面端 `src-tauri` **6 / 6** + 前端 `tsc --noEmit && vite build`（`104.61 kB gzip`，0 错误）。
 
 ---
 

@@ -44,3 +44,8 @@ twinsub-mkv = { path = "crates/twinsub-mkv" }
 twinsub-render-client = { path = "crates/twinsub-render-client" }
 matroska-demuxer = "0.9"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

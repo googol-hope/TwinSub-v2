@@ -12,5 +12,6 @@ pub use protocol::{
 };
 pub use shm::SharedFrameBuffer;
 pub use supervisor::{
-    RenderClientError, RenderFrameRequest, RenderWorkerSupervisor, RenderedFrame, WorkerConfig,
+    RenderClientError, RenderFrameRequest, RenderWorkerSupervisor, RenderedDirtyFrame,
+    RenderedFrame, WorkerConfig,
 };

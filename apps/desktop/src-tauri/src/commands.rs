@@ -26,7 +26,7 @@ use crate::presets_store::{
 };
 use crate::state::{
     AppState, FileSummaryDto, LoadedSubtitleEntry, PreviewFrameMeta, QueueSource,
-    pack_binary_preview_frame,
+    pack_binary_dirty_preview_frame,
 };
 
 #[derive(Debug, Serialize)]
@@ -923,15 +923,31 @@ pub fn render_preview_frame(
         }
     };
 
+    // Lazily initialize RenderWorkerSupervisor without nested locks (worker <-> fonts).
+    let needs_init = {
+        let worker_guard = state.worker.lock().map_err(|e| e.to_string())?;
+        worker_guard.is_none()
+    };
+    let initial_fonts = if needs_init {
+        Some(state.fonts.lock().map_err(|e| e.to_string())?.clone())
+    } else {
+        None
+    };
+
     let mut worker_guard = state.worker.lock().map_err(|e| e.to_string())?;
     if worker_guard.is_none() {
-        let sup = RenderWorkerSupervisor::new(WorkerConfig::default()).map_err(|e| e.to_string())?;
+        let config = WorkerConfig {
+            initial_slot_pixels: 1280 * 720,
+            initial_font_index: initial_fonts,
+            ..WorkerConfig::default()
+        };
+        let sup = RenderWorkerSupervisor::new(config).map_err(|e| e.to_string())?;
         *worker_guard = Some(sup);
     }
     let sup = worker_guard.as_mut().unwrap();
     sup.publish_latest_generation(request.generation);
     let frame = sup
-        .render_frame_for_generation(
+        .render_frame_dirty_straight_rgba(
             request.generation,
             &RenderFrameRequest {
                 width: request.width,
@@ -943,6 +959,7 @@ pub fn render_preview_frame(
             },
         )
         .map_err(|e| e.to_string())?;
+    drop(worker_guard);
 
     let (dx, dy, dw, dh) = match frame.dirty_rect {
         Some(r) => (r.x, r.y, r.width, r.height),
@@ -965,7 +982,7 @@ pub fn render_preview_frame(
         recovered_from_crash: frame.recovered_from_crash,
     };
 
-    let packed = pack_binary_preview_frame(&meta, &frame.rgba_premultiplied, frame.width, frame.dirty_rect)?;
+    let packed = pack_binary_dirty_preview_frame(&meta, &frame.dirty_straight_rgba)?;
     Ok(Response::new(packed))
 }
 
@@ -1126,9 +1143,15 @@ pub fn cancel_batch_export(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub fn refresh_system_fonts(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    let mut f = state.fonts.lock().map_err(|e| e.to_string())?;
-    f.refresh();
-    Ok(f.list_families().to_vec())
+    let (families, refreshed_index) = {
+        let mut f = state.fonts.lock().map_err(|e| e.to_string())?;
+        f.refresh();
+        (f.list_families().to_vec(), f.clone())
+    };
+    if let Some(sup) = state.worker.lock().map_err(|e| e.to_string())?.as_mut() {
+        sup.set_font_index(refreshed_index);
+    }
+    Ok(families)
 }
 
 #[tauri::command]

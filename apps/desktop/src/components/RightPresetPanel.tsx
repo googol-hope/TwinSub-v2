@@ -146,7 +146,7 @@ export function RightPresetPanel({
 
   return (
     <aside
-      className="flex w-[320px] shrink-0 flex-col border-l overflow-hidden"
+      className="flex w-[300px] shrink-0 flex-col border-l overflow-hidden"
       style={{
         backgroundColor: 'var(--bg-panel)',
         borderColor: 'var(--border-subtle)',

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { ChevronDown, Search } from 'lucide-react';
 import { isLikelyCjkFont } from '../lib/fontGroups';
 
@@ -9,11 +9,17 @@ interface FontPickerProps {
   label?: string;
 }
 
-export function FontPicker({ value, fonts, onChange, label }: FontPickerProps) {
+export const FontPicker = memo(function FontPicker({
+  value,
+  fonts,
+  onChange,
+  label,
+}: FontPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
 
   const { cjkFonts, latinFonts } = useMemo(() => {
+    if (!open) return { cjkFonts: [] as string[], latinFonts: [] as string[] };
     const q = query.trim().toLowerCase();
     const filtered = q ? fonts.filter((f) => f.toLowerCase().includes(q)) : fonts;
     const cjk: string[] = [];
@@ -23,7 +29,7 @@ export function FontPicker({ value, fonts, onChange, label }: FontPickerProps) {
       else latin.push(f);
     }
     return { cjkFonts: cjk.slice(0, 80), latinFonts: latin.slice(0, 120) };
-  }, [fonts, query]);
+  }, [open, fonts, query]);
 
   return (
     <div className="relative">
@@ -134,4 +140,4 @@ export function FontPicker({ value, fonts, onChange, label }: FontPickerProps) {
       )}
     </div>
   );
-}
+});

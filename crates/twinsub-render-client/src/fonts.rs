@@ -4,6 +4,7 @@ use fontdb::Database;
 
 /// System font family index supporting English & localized CJK family names
 /// (e.g. `Microsoft YaHei` <-> `微软雅黑`) and hot refresh without app restart.
+#[derive(Debug, Clone)]
 pub struct SystemFontIndex {
     normalized_families: HashSet<String>,
     display_families: Vec<String>,
@@ -161,11 +162,9 @@ pub fn extract_requested_fonts_from_ass(ass_text: &str) -> Vec<String> {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        .then(|| &s[prefix.len()..])
 }
 
 fn extract_inline_fn_tags(text: &str, mut push: impl FnMut(&str)) {
@@ -181,11 +180,43 @@ fn extract_inline_fn_tags(text: &str, mut push: impl FnMut(&str)) {
             let tag_body = &cursor[bs + 1..];
             let next_bs = tag_body.find('\\').unwrap_or(tag_body.len());
             let tok = &tag_body[..next_bs];
-            if tok.len() > 2 && tok[..2].eq_ignore_ascii_case("fn") {
+            if tok.len() > 2 && tok.get(..2).is_some_and(|head| head.eq_ignore_ascii_case("fn")) {
                 push(&tok[2..]);
             }
             cursor = &tag_body[next_bs..];
         }
         rest = &after[close + 1..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_requested_fonts_handles_cjk_tags_without_panic() {
+        let ass = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+中文注释: 这行不应该 panic
+Style: Default,Microsoft YaHei,46,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+注释: 多字节前缀测试
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\特效}你好{\\fn微软雅黑}世界{\\fnArial}EN{\\风}尾
+";
+        let fonts = extract_requested_fonts_from_ass(ass);
+        assert_eq!(fonts, vec!["Microsoft YaHei", "微软雅黑", "Arial"]);
+    }
+
+    #[test]
+    fn strip_prefix_ci_handles_multibyte_boundaries() {
+        assert_eq!(strip_prefix_ci("特效字幕", "Style:"), None);
+        assert_eq!(strip_prefix_ci("风", "fn"), None);
+        assert_eq!(strip_prefix_ci("STYLE: Default", "Style:"), Some(" Default"));
     }
 }

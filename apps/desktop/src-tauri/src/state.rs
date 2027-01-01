@@ -428,6 +428,21 @@ pub fn pack_binary_preview_frame(
     Ok(out)
 }
 
+/// Pack already-extracted dirty-rect straight RGBA bytes with metadata header:
+/// `[u32 LE meta_len][meta_json][dirty_straight_rgba]`.
+pub fn pack_binary_dirty_preview_frame(
+    meta: &PreviewFrameMeta,
+    dirty_straight_rgba: &[u8],
+) -> Result<Vec<u8>, String> {
+    let meta_json = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
+    let meta_len = meta_json.len() as u32;
+    let mut out = Vec::with_capacity(4 + meta_json.len() + dirty_straight_rgba.len());
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(&meta_json);
+    out.extend_from_slice(dirty_straight_rgba);
+    Ok(out)
+}
+
 pub struct WorkspaceState {
     pub files: Vec<LoadedSubtitleEntry>,
     pub access_clock: u64,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   cancelFolderScan,
   deleteUserPreset,
@@ -79,6 +79,13 @@ export interface FileScopeState {
   orderOverrides: Record<number, boolean>;
   mode: TransformMode;
 }
+
+const EMPTY_SCOPE: FileScopeState = {
+  selectedStyles: [],
+  excludedEvents: [],
+  orderOverrides: {},
+  mode: 'normal',
+};
 
 export function useWorkspace() {
   const [ready, setReady] = useState(false);
@@ -229,13 +236,11 @@ export function useWorkspace() {
     });
   }, []);
 
-  const activeFile = files.find((f) => f.id === activeFileId) ?? null;
-  const activeScope: FileScopeState = (activeFile && scopes[activeFile.id]) || {
-    selectedStyles: [],
-    excludedEvents: [],
-    orderOverrides: {},
-    mode: 'normal',
-  };
+  const activeFile = useMemo(
+    () => files.find((f) => f.id === activeFileId) ?? null,
+    [files, activeFileId],
+  );
+  const activeScope: FileScopeState = (activeFile && scopes[activeFile.id]) || EMPTY_SCOPE;
 
   const updateActiveScope = useCallback(
     (updater: (prev: FileScopeState) => FileScopeState) => {
@@ -438,17 +443,17 @@ export function useWorkspace() {
   );
 
   // Build effective preset applying temporary missing-font overrides for preview only.
-  const effectivePreviewPreset: PresetV2 = {
-    ...preset,
-    chinese: {
-      ...preset.chinese,
-      font: fontOverrides[preset.chinese.font] || preset.chinese.font,
-    },
-    english: {
-      ...preset.english,
-      font: fontOverrides[preset.english.font] || preset.english.font,
-    },
-  };
+  // Preserve reference identity when no override applies so PreviewStage avoids redundant renders.
+  const effectivePreviewPreset: PresetV2 = useMemo(() => {
+    const zhOverride = fontOverrides[preset.chinese.font];
+    const enOverride = fontOverrides[preset.english.font];
+    if (!zhOverride && !enOverride) return preset;
+    return {
+      ...preset,
+      chinese: zhOverride ? { ...preset.chinese, font: zhOverride } : preset.chinese,
+      english: enOverride ? { ...preset.english, font: enOverride } : preset.english,
+    };
+  }, [preset, fontOverrides]);
 
   return {
     ready,

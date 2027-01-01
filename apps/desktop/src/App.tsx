@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { BatchExportModal } from './components/BatchExportModal';
@@ -92,7 +92,7 @@ export default function App() {
     };
   }, [ws.isTauri, ws.addFilesByPaths, ws.addFolderByPath, ws.showToast]);
 
-  const handleOpenFiles = async () => {
+  const handleOpenFiles = useCallback(async () => {
     if (!ws.isTauri) {
       ws.showToast('info', '请在 Tauri 桌面应用中打开本地字幕文件');
       return;
@@ -112,9 +112,9 @@ export default function App() {
     if (cls.mkvFiles.length > 0) {
       setMkvModalPath(cls.mkvFiles[0]);
     }
-  };
+  }, [ws.isTauri, ws.showToast, ws.addFilesByPaths]);
 
-  const handleOpenFolder = async () => {
+  const handleOpenFolder = useCallback(async () => {
     if (!ws.isTauri) {
       ws.showToast('info', '请在 Tauri 桌面应用中选择文件夹');
       return;
@@ -126,9 +126,9 @@ export default function App() {
         ws.showToast('info', `文件夹中另发现 ${mkvs.length} 个 MKV 文件，可点击左栏「MKV」抽取`);
       }
     }
-  };
+  }, [ws.isTauri, ws.showToast, ws.addFolderByPath]);
 
-  const handleOpenMkv = async () => {
+  const handleOpenMkv = useCallback(async () => {
     if (!ws.isTauri) {
       ws.showToast('info', '请在 Tauri 桌面应用中选择 MKV 文件');
       return;
@@ -140,7 +140,43 @@ export default function App() {
     if (typeof picked === 'string') {
       setMkvModalPath(picked);
     }
-  };
+  }, [ws.isTauri, ws.showToast]);
+
+  const handleOpenMerge = useCallback(() => {
+    setMergeModalState({ open: true, a: null, b: null });
+  }, []);
+
+  const handleSelectQueueFile = useCallback(
+    (id: string) => {
+      ws.selectFile(id);
+    },
+    [ws.selectFile],
+  );
+
+  const handleUpdateMarginBottom = useCallback(
+    (val: number, recordUndo: boolean) => {
+      ws.updatePreset(
+        (prev) => ({
+          ...prev,
+          layout: { ...prev.layout, marginBottom: val },
+        }),
+        recordUndo,
+      );
+    },
+    [ws.updatePreset],
+  );
+
+  const handleToggleZoomFocus = useCallback(() => {
+    ws.setZoomFocus((z) => !z);
+  }, [ws.setZoomFocus]);
+
+  const handleApplyTempFontOverride = useCallback(
+    (orig: string, replacement: string) => {
+      ws.setFontOverrides((prev) => ({ ...prev, [orig]: replacement }));
+      ws.showToast('info', `已临时使用 ${replacement} 预览（导出仍保留原字体名 ${orig}）`);
+    },
+    [ws.setFontOverrides, ws.showToast],
+  );
 
   const handleExport = async () => {
     if (!ws.activeFile) return;
@@ -212,18 +248,16 @@ export default function App() {
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <LeftQueuePanel
-          width={256}
+          width={236}
           files={ws.files}
           activeFile={ws.activeFile}
           activeScope={ws.activeScope}
-          onSelectFile={(id) => {
-            ws.selectFile(id);
-          }}
+          onSelectFile={handleSelectQueueFile}
           onRemoveFile={ws.removeFile}
           onOpenFiles={handleOpenFiles}
           onOpenFolder={handleOpenFolder}
           onOpenMkv={handleOpenMkv}
-          onOpenMerge={() => setMergeModalState({ open: true, a: null, b: null })}
+          onOpenMerge={handleOpenMerge}
           scanning={ws.scanning}
           scanProgress={ws.scanProgress}
           onCancelScan={ws.handleCancelFolderScan}
@@ -238,29 +272,18 @@ export default function App() {
           onSelectEvent={ws.setActiveEventId}
           onUpdateScope={ws.updateActiveScope}
           preset={ws.effectivePreviewPreset}
-          onUpdateMarginBottom={(val, recordUndo) =>
-            ws.updatePreset(
-              (prev) => ({
-                ...prev,
-                layout: { ...prev.layout, marginBottom: val },
-              }),
-              recordUndo,
-            )
-          }
+          onUpdateMarginBottom={handleUpdateMarginBottom}
           backdropId={ws.backdropId}
           onBackdropChange={ws.setBackdropId}
           customBackdropUrl={ws.customBackdropUrl}
           onCustomBackdropChange={ws.setCustomBackdropUrl}
           compareMode={ws.compareMode}
           zoomFocus={ws.zoomFocus}
-          onToggleZoomFocus={() => ws.setZoomFocus((z) => !z)}
+          onToggleZoomFocus={handleToggleZoomFocus}
           reviewOpen={ws.reviewOpen}
           onSetReviewOpen={ws.setReviewOpen}
           systemFonts={ws.systemFonts}
-          onApplyTempFontOverride={(orig, replacement) => {
-            ws.setFontOverrides((prev) => ({ ...prev, [orig]: replacement }));
-            ws.showToast('info', `已临时使用 ${replacement} 预览（导出仍保留原字体名 ${orig}）`);
-          }}
+          onApplyTempFontOverride={handleApplyTempFontOverride}
           onRefreshFonts={ws.handleRefreshFonts}
         />
 
@@ -285,7 +308,7 @@ export default function App() {
       {/* Quick Merge Banner when dropping exactly 2 subtitle files */}
       {mergeSuggestion && (
         <div
-          className="fixed bottom-16 right-6 z-40 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs shadow-xl backdrop-blur-md"
+          className="fixed bottom-16 right-6 z-40 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs shadow-xl"
           style={{
             backgroundColor: 'var(--bg-panel-elevated)',
             borderColor: 'rgba(245,158,11,0.4)',
@@ -318,14 +341,14 @@ export default function App() {
       {/* Global Toast */}
       {ws.toast && (
         <div
-          className="fixed bottom-14 left-1/2 z-50 -translate-x-1/2 rounded-full border px-4 py-1.5 text-xs font-medium shadow-xl backdrop-blur-md"
+          className="fixed bottom-14 left-1/2 z-50 -translate-x-1/2 rounded-full border px-4 py-1.5 text-xs font-medium shadow-xl"
           style={{
             backgroundColor:
               ws.toast.kind === 'error'
-                ? 'rgba(127, 29, 29, 0.92)'
+                ? 'rgba(127, 29, 29, 0.96)'
                 : ws.toast.kind === 'success'
-                  ? 'rgba(6, 78, 59, 0.92)'
-                  : 'rgba(15, 23, 42, 0.92)',
+                  ? 'rgba(6, 78, 59, 0.96)'
+                  : 'rgba(15, 23, 42, 0.96)',
             borderColor: 'rgba(255,255,255,0.14)',
             color: '#f8fafc',
           }}

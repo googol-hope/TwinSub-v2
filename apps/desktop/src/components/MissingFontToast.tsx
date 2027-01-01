@@ -32,9 +32,9 @@ export function MissingFontToast({
 
   return (
     <div
-      className="absolute right-3 top-3 z-20 max-w-xs rounded-xl border p-3 shadow-xl backdrop-blur-md"
+      className="absolute right-3 top-3 z-20 max-w-xs rounded-xl border p-3 shadow-xl"
       style={{
-        backgroundColor: 'rgba(19, 22, 29, 0.88)',
+        backgroundColor: 'rgba(19, 22, 29, 0.94)',
         borderColor: 'rgba(245, 158, 11, 0.4)',
         color: '#f8fafc',
       }}
