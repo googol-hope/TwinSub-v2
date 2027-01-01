@@ -40,13 +40,19 @@ def cmd_stage_sidecar(args: argparse.Namespace) -> int:
         if not args.arm64_worker or not args.x86_64_worker:
             print("[err] --universal requires --arm64-worker and --x86_64-worker", file=sys.stderr)
             return 1
+        arm64_out = BINARIES_DIR / "twinsub-render-worker-aarch64-apple-darwin"
+        x86_64_out = BINARIES_DIR / "twinsub-render-worker-x86_64-apple-darwin"
+        shutil.copy2(args.arm64_worker, arm64_out)
+        shutil.copy2(args.x86_64_worker, x86_64_out)
+        make_executable(arm64_out)
+        make_executable(x86_64_out)
         out_path = BINARIES_DIR / "twinsub-render-worker-universal-apple-darwin"
         subprocess.run(
             ["lipo", "-create", str(args.arm64_worker), str(args.x86_64_worker), "-output", str(out_path)],
             check=True,
         )
         make_executable(out_path)
-        print(f"[ok] staged universal sidecar -> {out_path}")
+        print(f"[ok] staged arch slices + universal sidecar -> {BINARIES_DIR}")
         return 0
 
     if not args.target or not args.worker:
