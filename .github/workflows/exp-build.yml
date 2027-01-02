@@ -1,0 +1,90 @@
+name: Experimental UI PoC Build (Slint)
+
+on:
+  push:
+    branches:
+      - "exp/ui-*"
+  workflow_dispatch:
+
+jobs:
+  build-exp-slint:
+    name: Windows x64 (Slint PoC Portable ZIP)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Cache static libass (Windows MSVC)
+        id: cache-libass
+        uses: actions/cache@v4
+        with:
+          path: vendor/libass/x86_64-pc-windows-msvc
+          key: libass-v4-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-x86_64-pc-windows-msvc
+
+      - name: Install native build tools (on cache miss)
+        if: steps.cache-libass.outputs.cache-hit != 'true'
+        run: |
+          choco install ninja pkgconfiglite nasm -y
+          python -m pip install --upgrade meson
+
+      - name: Build static libass (on cache miss)
+        if: steps.cache-libass.outputs.cache-hit != 'true'
+        run: python scripts/build-libass.py --target x86_64-pc-windows-msvc
+
+      - name: Verify static libass SHA-256 manifest
+        run: python scripts/build-libass.py --target x86_64-pc-windows-msvc --check-only
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "exp-slint"
+
+      - name: Build isolated render worker
+        run: cargo build --release -p twinsub-render-worker --target x86_64-pc-windows-msvc
+
+      - name: Build Slint PoC app
+        run: cargo build --manifest-path apps/exp-slint/Cargo.toml --release --target x86_64-pc-windows-msvc
+
+      - name: Package portable ZIP and report sizes
+        shell: pwsh
+        run: |
+          $stage = "dist-exp/stage"
+          $zipPath = "dist-exp/TwinSub-v2-exp-slint-windows-x64-portable.zip"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $appSrc = "apps/exp-slint/target/x86_64-pc-windows-msvc/release/twinsub-exp-slint.exe"
+          $workerSrc = "target/x86_64-pc-windows-msvc/release/twinsub-render-worker.exe"
+
+          Copy-Item $appSrc "$stage/TwinSub-v2-exp-slint.exe"
+          Copy-Item $workerSrc "$stage/twinsub-render-worker.exe"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Copy-Item "docs/THIRD-PARTY-NOTICES.md" "$stage/THIRD-PARTY-NOTICES.md"
+          Copy-Item "LICENSES" "$stage/LICENSES" -Recurse
+
+          Compress-Archive -Force -Path "$stage/*" -DestinationPath $zipPath
+
+          Write-Host "=== Artifact Size Report ==="
+          foreach ($item in @(
+            @{ Name = "TwinSub-v2-exp-slint.exe"; Path = "$stage/TwinSub-v2-exp-slint.exe" },
+            @{ Name = "twinsub-render-worker.exe"; Path = "$stage/twinsub-render-worker.exe" },
+            @{ Name = "TwinSub-v2-exp-slint-windows-x64-portable.zip"; Path = $zipPath }
+          )) {
+            $bytes = (Get-Item $item.Path).Length
+            $mb = [math]::Round($bytes / 1MB, 2)
+            Write-Host ("{0}: {1} MB ({2} bytes)" -f $item.Name, $mb, $bytes)
+          }
+
+          Remove-Item -Recurse -Force $stage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exp-slint-windows-x64
+          path: dist-exp/TwinSub-v2-exp-slint-windows-x64-portable.zip

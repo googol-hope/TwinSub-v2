@@ -1,0 +1,695 @@
+import { LineEdit, Palette, Slider } from "std-widgets.slint";
+
+export struct PresetItem {
+    id: string,
+    name: string,
+    swatch: color,
+    has-box: bool,
+}
+
+component SectionTitle inherits Text {
+    color: #8d99ae;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.6px;
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    height: primary ? 38px : 32px;
+    border-radius: 6px;
+    background: !enabled ? #181d27
+        : primary ? (ta.pressed ? #2f65d4 : (ta.has-hover ? #5893ff : #3d7cf7))
+        : (ta.pressed ? #2b3548 : (ta.has-hover ? #252e40 : #1d2433));
+    border-width: 1px;
+    border-color: !enabled ? #232a38
+        : primary ? #5a94ff
+        : (ta.has-hover ? #3d4b66 : #2b3547);
+
+    Text {
+        text: root.label;
+        color: !root.enabled ? #5c6678 : (root.primary ? #ffffff : #e6ecf5);
+        font-size: root.primary ? 13px : 12px;
+        font-weight: root.primary ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PresetButton inherits Rectangle {
+    in property <string> label;
+    in property <color> swatch;
+    in property <bool> has-box: false;
+    in property <bool> selected: false;
+    callback clicked;
+
+    height: 36px;
+    border-radius: 6px;
+    background: root.selected ? #213456 : (ta.has-hover ? #222a3a : #191f2c);
+    border-width: 1px;
+    border-color: root.selected ? #4f8cff : (ta.has-hover ? #3b4863 : #283144);
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        alignment: start;
+
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: root.has-box ? #0b0d12 : transparent;
+            border-width: root.has-box ? 1px : 0px;
+            border-color: #4b5568;
+
+            Rectangle {
+                width: root.has-box ? 8px : 10px;
+                height: root.has-box ? 8px : 10px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 2px;
+                background: root.swatch;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.selected ? #ffffff : #d8e0ec;
+            font-size: 11px;
+            font-weight: root.selected ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MetricBadge inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: #dce4f2;
+
+    height: 22px;
+    border-radius: 4px;
+    background: #191f2c;
+    border-width: 1px;
+    border-color: #262f42;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 5px;
+
+        Text {
+            text: root.label;
+            color: #7c889e;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: root.value;
+            color: root.value-color;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "TwinSub v2 PoC (Slint)";
+    preferred-width: 1140px;
+    preferred-height: 660px;
+    min-width: 920px;
+    min-height: 560px;
+    background: #0c0e13;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    // Left panel state
+    in property <string> file-name: "演示字幕 · 寂静之海 (双语)";
+    in property <string> file-meta: "ASS · UTF-8 · 1920×1080";
+    in property <string> event-counter: "0 / 0";
+    in property <string> event-time: "";
+    in property <string> event-style: "";
+    in property <string> event-text: "";
+    in property <bool> can-prev: false;
+    in property <bool> can-next: false;
+    in property <string> worker-status: "Worker: 初始化中...";
+
+    // Center stage state
+    in property <image> subtitle-image;
+    in property <string> render-time-text: "-- ms";
+    in property <string> render-res-text: "1280×720";
+    in property <string> micro-ass-bytes-text: "-- B";
+    in property <string> stage-note: "";
+    in property <string> error-text: "";
+
+    // Right panel state
+    in property <[PresetItem]> presets: [];
+    in property <int> selected-preset-index: 0;
+    in-out property <float> zh-font-size: 52.0;
+    in-out property <float> outline-width: 2.2;
+    in-out property <float> margin-bottom: 52.0;
+    in property <string> zh-font-size-label: "52 px";
+    in property <string> outline-width-label: "2.2";
+    in property <string> margin-bottom-label: "52 px";
+    in property <string> box-mode-hint: "";
+    in-out property <string> ime-test-text: "";
+    in property <string> export-status: "";
+
+    // Callbacks
+    callback open-file();
+    callback prev-event();
+    callback next-event();
+    callback select-preset(int);
+    callback zh-font-size-changed(float);
+    callback outline-width-changed(float);
+    callback margin-bottom-changed(float);
+    callback export-ass();
+
+    HorizontalLayout {
+        spacing: 0px;
+
+        // ==================== LEFT PANEL (~230px) ====================
+        Rectangle {
+            width: 230px;
+            background: #131720;
+
+            // Right divider
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                height: 100%;
+                background: #222938;
+            }
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 12px;
+
+                // Header
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "TwinSub v2";
+                        color: #f0f4fa;
+                        font-size: 16px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "双语字幕样式美化 · 实验版";
+                        color: #7e8aa1;
+                        font-size: 11px;
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: #222938;
+                }
+
+                // File info card
+                VerticalLayout {
+                    spacing: 6px;
+                    SectionTitle { text: "当前字幕文件"; }
+
+                    Rectangle {
+                        border-radius: 6px;
+                        background: #1a202e;
+                        border-width: 1px;
+                        border-color: #273044;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+
+                            Text {
+                                text: root.file-name;
+                                color: #eef2f8;
+                                font-size: 12px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: root.file-meta;
+                                color: #8c98ae;
+                                font-size: 11px;
+                            }
+                        }
+                    }
+
+                    ActionButton {
+                        label: "打开字幕";
+                        clicked => { root.open-file(); }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: #222938;
+                }
+
+                // Event navigation
+                VerticalLayout {
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        SectionTitle {
+                            text: "对白导航";
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Text {
+                            text: root.event-counter;
+                            color: #82aef7;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ActionButton {
+                            label: "上一句";
+                            horizontal-stretch: 1;
+                            enabled: root.can-prev;
+                            clicked => { root.prev-event(); }
+                        }
+                        ActionButton {
+                            label: "下一句";
+                            horizontal-stretch: 1;
+                            enabled: root.can-next;
+                            clicked => { root.next-event(); }
+                        }
+                    }
+
+                    Rectangle {
+                        border-radius: 6px;
+                        background: #181d29;
+                        border-width: 1px;
+                        border-color: #242c3e;
+
+                        VerticalLayout {
+                            padding: 9px;
+                            spacing: 4px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: root.event-time;
+                                    color: #7d89a0;
+                                    font-size: 10px;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text {
+                                    text: root.event-style;
+                                    color: #6b9ef5;
+                                    font-size: 10px;
+                                }
+                            }
+
+                            Text {
+                                text: root.event-text;
+                                color: #d5dce8;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                Rectangle {
+                    height: 1px;
+                    background: #222938;
+                }
+
+                // Worker status & attribution
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: root.worker-status;
+                        color: #6f9e85;
+                        font-size: 10px;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: "Powered by Slint (PoC)";
+                        color: #667085;
+                        font-size: 10px;
+                    }
+                }
+            }
+        }
+
+        // ==================== CENTER STAGE ====================
+        Rectangle {
+            horizontal-stretch: 1;
+            background: #0a0c10;
+
+            VerticalLayout {
+                spacing: 0px;
+
+                // Preview stage with dark cinema gradient
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: @linear-gradient(180deg, #1b2233 0%, #0d1017 48%, #07080c 100%);
+                    clip: true;
+
+                    // Subtle vignette / cinema frame guide
+                    Rectangle {
+                        x: 18px;
+                        y: 18px;
+                        width: max(0px, parent.width - 36px);
+                        height: max(0px, parent.height - 36px);
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #ffffff14;
+                        background: @radial-gradient(circle, #18203088 0%, #06070bcc 100%);
+                        clip: true;
+
+                        // Subtle horizon line for dark cinema feel
+                        Rectangle {
+                            x: 0px;
+                            y: parent.height * 0.62;
+                            width: parent.width;
+                            height: 1px;
+                            background: #ffffff08;
+                        }
+
+                        // Subtle top-left stage badge
+                        Rectangle {
+                            x: 12px;
+                            y: 10px;
+                            height: 22px;
+                            width: badge-text.preferred-width + 16px;
+                            border-radius: 4px;
+                            background: #00000066;
+                            border-width: 1px;
+                            border-color: #ffffff14;
+
+                            badge-text := Text {
+                                text: "libass 独立进程实时预览";
+                                color: #aab4c8;
+                                font-size: 10px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // Subtitle overlay rendered by isolated libass worker
+                        Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.subtitle-image;
+                            image-fit: contain;
+                        }
+
+                        // Optional error overlay
+                        if root.error-text != "": Rectangle {
+                            x: 20px;
+                            y: 44px;
+                            width: max(0px, parent.width - 40px);
+                            height: err-label.preferred-height + 16px;
+                            border-radius: 6px;
+                            background: #44161bcc;
+                            border-width: 1px;
+                            border-color: #e5535b;
+
+                            err-label := Text {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                text: root.error-text;
+                                color: #ffd4d6;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // Bottom status strip
+                Rectangle {
+                    height: 38px;
+                    background: #10141c;
+
+                    Rectangle {
+                        y: 0px;
+                        width: 100%;
+                        height: 1px;
+                        background: #222938;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 8px;
+                        alignment: start;
+
+                        MetricBadge {
+                            label: "渲染耗时";
+                            value: root.render-time-text;
+                            value-color: #6ce0a7;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        MetricBadge {
+                            label: "分辨率";
+                            value: root.render-res-text;
+                            value-color: #8ab4f8;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        MetricBadge {
+                            label: "Micro-ASS";
+                            value: root.micro-ass-bytes-text;
+                            value-color: #f3c677;
+                            y: (parent.height - self.height) / 2;
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        if root.stage-note != "": Text {
+                            text: root.stage-note;
+                            color: #8d99ae;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ==================== RIGHT PANEL (~300px) ====================
+        Rectangle {
+            width: 300px;
+            background: #131720;
+
+            // Left divider
+            Rectangle {
+                x: 0px;
+                width: 1px;
+                height: 100%;
+                background: #222938;
+            }
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 12px;
+
+                // Presets section (8 built-in presets in 2x4 layout)
+                VerticalLayout {
+                    spacing: 8px;
+                    SectionTitle { text: "内置预设样式 (8)"; }
+
+                    VerticalLayout {
+                        spacing: 6px;
+
+                        for row in [0, 1, 2, 3]: HorizontalLayout {
+                            spacing: 6px;
+
+                            if (row * 2) < root.presets.length: PresetButton {
+                                horizontal-stretch: 1;
+                                label: root.presets[row * 2].name;
+                                swatch: root.presets[row * 2].swatch;
+                                has-box: root.presets[row * 2].has-box;
+                                selected: root.selected-preset-index == (row * 2);
+                                clicked => { root.select-preset(row * 2); }
+                            }
+
+                            if (row * 2 + 1) < root.presets.length: PresetButton {
+                                horizontal-stretch: 1;
+                                label: root.presets[row * 2 + 1].name;
+                                swatch: root.presets[row * 2 + 1].swatch;
+                                has-box: root.presets[row * 2 + 1].has-box;
+                                selected: root.selected-preset-index == (row * 2 + 1);
+                                clicked => { root.select-preset(row * 2 + 1); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: #222938;
+                }
+
+                // Sliders section
+                VerticalLayout {
+                    spacing: 10px;
+                    SectionTitle { text: "样式微调"; }
+
+                    // Chinese font size (24..=96)
+                    VerticalLayout {
+                        spacing: 3px;
+                        HorizontalLayout {
+                            Text {
+                                text: "中文字号";
+                                color: #dce3ee;
+                                font-size: 12px;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: root.zh-font-size-label;
+                                color: #82aef7;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                        }
+                        Slider {
+                            minimum: 24;
+                            maximum: 96;
+                            step: 1;
+                            value <=> root.zh-font-size;
+                            changed(val) => { root.zh-font-size-changed(val); }
+                        }
+                    }
+
+                    // Outline width (0.0..=6.0)
+                    VerticalLayout {
+                        spacing: 3px;
+                        HorizontalLayout {
+                            Text {
+                                text: "描边宽度";
+                                color: #dce3ee;
+                                font-size: 12px;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: root.outline-width-label;
+                                color: #82aef7;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                        }
+                        Slider {
+                            minimum: 0.0;
+                            maximum: 6.0;
+                            step: 0.1;
+                            value <=> root.outline-width;
+                            changed(val) => { root.outline-width-changed(val); }
+                        }
+                    }
+
+                    // Bottom margin (0..=200)
+                    VerticalLayout {
+                        spacing: 3px;
+                        HorizontalLayout {
+                            Text {
+                                text: "底边距";
+                                color: #dce3ee;
+                                font-size: 12px;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: root.margin-bottom-label;
+                                color: #82aef7;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                        }
+                        Slider {
+                            minimum: 0;
+                            maximum: 200;
+                            step: 1;
+                            value <=> root.margin-bottom;
+                            changed(val) => { root.margin-bottom-changed(val); }
+                        }
+                    }
+
+                    if root.box-mode-hint != "": Text {
+                        text: root.box-mode-hint;
+                        color: #d6a95c;
+                        font-size: 10px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: #222938;
+                }
+
+                // IME test input
+                VerticalLayout {
+                    spacing: 6px;
+                    SectionTitle { text: "输入法测试 (微软拼音 IME)"; }
+
+                    LineEdit {
+                        placeholder-text: "点击此处输入中文测试 IME...";
+                        text <=> root.ime-test-text;
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                if root.export-status != "": Rectangle {
+                    border-radius: 6px;
+                    background: #142620;
+                    border-width: 1px;
+                    border-color: #275e48;
+
+                    Text {
+                        x: 9px;
+                        y: 7px;
+                        width: parent.width - 18px;
+                        text: root.export-status;
+                        color: #8ee0ba;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                ActionButton {
+                    label: "导出 ASS";
+                    primary: true;
+                    clicked => { root.export-ass(); }
+                }
+            }
+        }
+    }
+}

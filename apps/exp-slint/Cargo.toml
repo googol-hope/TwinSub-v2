@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "twinsub-exp-slint"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[dependencies]
+slint = "1.19.1"
+rfd = "0.18"
+twinsub-core = { path = "../../crates/twinsub-core" }
+twinsub-render-client = { path = "../../crates/twinsub-render-client" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
