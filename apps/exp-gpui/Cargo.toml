@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "twinsub-exp-gpui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+rfd = "0.18"
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+twinsub-core = { path = "../../crates/twinsub-core" }
+twinsub-render-client = { path = "../../crates/twinsub-render-client" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,81 @@
+name: Experimental UI PoC Build
+
+on:
+  push:
+    branches:
+      - "exp/ui-*"
+  workflow_dispatch:
+
+jobs:
+  build-exp-gpui:
+    name: Windows x64 (GPUI PoC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Cache static libass (Windows MSVC)
+        id: cache-libass
+        uses: actions/cache@v4
+        with:
+          path: vendor/libass/x86_64-pc-windows-msvc
+          key: libass-v4-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-x86_64-pc-windows-msvc
+
+      - name: Install native build tools (on cache miss)
+        if: steps.cache-libass.outputs.cache-hit != 'true'
+        run: |
+          choco install ninja pkgconfiglite nasm -y
+          python -m pip install --upgrade meson
+
+      - name: Build static libass (on cache miss)
+        if: steps.cache-libass.outputs.cache-hit != 'true'
+        run: python scripts/build-libass.py --target x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "exp-gpui"
+
+      - name: Build isolated render worker
+        run: cargo build --release -p twinsub-render-worker --target x86_64-pc-windows-msvc
+
+      - name: Build GPUI PoC app
+        run: cargo build --manifest-path apps/exp-gpui/Cargo.toml --release --target x86_64-pc-windows-msvc
+
+      - name: Package portable ZIP & report sizes
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-exp/stage | Out-Null
+          $appExe = "apps/exp-gpui/target/x86_64-pc-windows-msvc/release/twinsub-exp-gpui.exe"
+          $workerExe = "target/x86_64-pc-windows-msvc/release/twinsub-render-worker.exe"
+          Copy-Item $appExe dist-exp/stage/TwinSub-v2-exp-gpui.exe
+          Copy-Item $workerExe dist-exp/stage/twinsub-render-worker.exe
+          Copy-Item LICENSE dist-exp/stage/
+          Copy-Item docs/THIRD-PARTY-NOTICES.md dist-exp/stage/
+          Copy-Item -Recurse LICENSES dist-exp/stage/LICENSES
+
+          $zipPath = "dist-exp/TwinSub-v2-exp-gpui-windows-x64-portable.zip"
+          Compress-Archive -Force -Path dist-exp/stage/* -DestinationPath $zipPath
+
+          foreach ($item in @(
+            @{ Label = "TwinSub-v2-exp-gpui.exe"; Path = "dist-exp/stage/TwinSub-v2-exp-gpui.exe" },
+            @{ Label = "twinsub-render-worker.exe"; Path = "dist-exp/stage/twinsub-render-worker.exe" },
+            @{ Label = "Portable ZIP"; Path = $zipPath }
+          )) {
+            $bytes = (Get-Item $item.Path).Length
+            $mb = [math]::Round($bytes / 1MB, 2)
+            Write-Host ("{0}: {1} MB ({2} bytes)" -f $item.Label, $mb, $bytes)
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exp-gpui-windows-x64
+          path: dist-exp/TwinSub-v2-exp-gpui-windows-x64-portable.zip
