@@ -13,7 +13,9 @@ rfd = "0.18"
 image = { version = "0.25", default-features = false }
 smallvec = "1"
 twinsub-core = { path = "../../crates/twinsub-core" }
+twinsub-mkv = { path = "../../crates/twinsub-mkv" }
 twinsub-render-client = { path = "../../crates/twinsub-render-client" }
+twinsub-app = { path = "../../crates/twinsub-app" }
 
 [profile.release]
 opt-level = "s"

@@ -1,345 +1,625 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod model;
+mod render_pipeline;
 mod text_input;
+mod theme;
+mod ui_left_panel;
+mod ui_preview_stage;
+mod ui_right_panel;
+mod ui_topbar;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Context, Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, RenderImage, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, canvas, div, img, linear_color_stop, linear_gradient,
-    prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyBinding, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollHandle, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
 use gpui_platform::application;
-use image::{Frame, RgbaImage};
-use smallvec::SmallVec;
-
-use twinsub_core::model::ast::EventKind;
+use twinsub_app::presets_store::{AppPreferences, StoredPresetEntry, encode_share_code};
+use twinsub_app::services::{
+    PreviewRenderRequest, classify_dropped_paths, export_single_ass, import_preset_file,
+    init_workspace, open_subtitle_files, refresh_system_fonts, render_preview_frame_dirty,
+    select_and_load_file,
+};
+use twinsub_app::state::{AppState, FileSummaryDto};
 use twinsub_core::{
-    ConvertOptions, PresetV2, SubtitleDocument, TransformMode, atomic_write_non_overwriting,
-    build_micro_ass_for_event, builtin_presets, convert_document, parse_subtitle_bytes,
-    parse_subtitle_file,
-};
-use twinsub_render_client::{
-    RenderFrameRequest, RenderWorkerSupervisor, SystemFontIndex, WorkerConfig,
+    OutputMode, PresetV2, ScanOptions, ScanProgress, TransformMode,
+    scan_subtitle_files_with_options,
 };
 
-use text_input::{TextInput, bind_text_input_keys};
+use model::{
+    BackdropKind, ColorTarget, CompareMode, DragInteraction, InspectorTab, ReviewFilter, SliderId,
+    ToastKind, ToastMessage, UndoStack, effective_preview_preset,
+};
+use render_pipeline::{
+    NORMAL_MAX_H, NORMAL_MAX_W, build_color_hue_bar_image, build_color_sv_image,
+    compute_preview_render_size, dirty_straight_rgba_to_render_image, fit_stage_box,
+};
+use text_input::{TextInput, TextInputEvent, bind_text_input_keys};
+use theme::{ThemeMode, ThemePalette, hsv_to_rgb, parse_hex_rgb, rgb_to_hex, rgb_to_hsv};
 
-const DEMO_SUBTITLE_ASS: &str = r#"[Script Info]
-Title: TwinSub v2 Demo Bilingual Subtitle
-ScriptType: v4.00+
-WrapStyle: 0
-ScaledBorderAndShadow: yes
-PlayResX: 1920
-PlayResY: 1080
+actions!(twinsub_workbench, [UndoAction, RedoAction]);
 
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Subtitle,Microsoft YaHei,46,&H00E8E8E8,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,60,60,40,1
-Style: Sign_Top,Arial,36,&H0000E5FF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,0,8,20,20,24,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:01.00,0:00:05.00,Subtitle,,0,0,0,,有些光要穿越一万年，才能抵达你眼前。\NSome light travels ten thousand years just to reach your eyes.
-Dialogue: 0,0:00:05.50,0:00:09.50,Subtitle,,0,0,0,,这是{\i1}真正重要{\i0}的一句话——\NThis is the {\i1}one line{\i0} that truly matters.
-Dialogue: 0,0:00:10.00,0:00:13.50,Subtitle,,0,0,0,,{\pos(960,120)}第一幕 · 寂静之海\NACT I · Sea of Tranquility
-Dialogue: 0,0:00:14.00,0:00:17.50,Subtitle,,0,0,0,,我们准备好了。\NReady when you are.\N那就出发吧。
-Dialogue: 0,0:00:18.00,0:00:21.50,Sign_Top,,0,0,0,,东京 · 新宿\NShinjuku, Tokyo
-"#;
-
-const PREVIEW_MAX_W: u32 = 1280;
-const PREVIEW_MAX_H: u32 = 720;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SliderKind {
-    ZhSize = 0,
-    OutlineWidth = 1,
-    MarginBottom = 2,
-}
-
-impl SliderKind {
-    fn range(self) -> (f32, f32) {
-        match self {
-            SliderKind::ZhSize => (24.0, 96.0),
-            SliderKind::OutlineWidth => (0.0, 6.0),
-            SliderKind::MarginBottom => (0.0, 200.0),
-        }
-    }
-
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// Fit the subtitle `PlayRes` aspect ratio into `(max_w, max_h)` using even dimensions (min 64).
-/// `PlayRes` only defines aspect ratio — we do NOT cap rasterization down to `384x288`.
-fn fit_aspect_into_box(play_res_x: u32, play_res_y: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    let aspect = (play_res_x.max(1) as f64) / (play_res_y.max(1) as f64);
-    let box_aspect = (max_w.max(64) as f64) / (max_h.max(64) as f64);
-    let (w, h) = if aspect >= box_aspect {
-        let w = max_w as f64;
-        (w, w / aspect)
-    } else {
-        let h = max_h as f64;
-        (h * aspect, h)
-    };
-    let even_max_w = (max_w & !1).max(64);
-    let even_max_h = (max_h & !1).max(64);
-    let wi = ((w.round() as u32) & !1).clamp(64, even_max_w);
-    let hi = ((h.round() as u32) & !1).clamp(64, even_max_h);
-    (wi, hi)
-}
-
-fn collect_dialogue_ids(doc: &SubtitleDocument) -> Vec<usize> {
-    doc.ass
-        .events
-        .iter()
-        .filter(|e| e.kind == EventKind::Dialogue)
-        .map(|e| e.id)
-        .collect()
-}
-
-struct RenderOutput {
+struct RenderFrameOutput {
     generation: u64,
     width: u32,
     height: u32,
     render_time_us: u64,
     micro_ass_bytes: usize,
-    bgra: Vec<u8>,
+    active_count: usize,
     missing_fonts: Vec<String>,
-    worker_pid: Option<u32>,
-    libass_version: Option<u32>,
     recovered_from_crash: bool,
+    image: Option<Arc<RenderImage>>,
 }
 
-struct TwinSubPocView {
-    doc: SubtitleDocument,
-    file_name: String,
-    file_path: Option<PathBuf>,
-    selected_styles: Vec<String>,
-    dialogue_event_ids: Vec<usize>,
-    current_event_idx: usize,
-
-    presets: Vec<PresetV2>,
-    active_preset_idx: usize,
-    active_preset: PresetV2,
-
-    worker: Arc<Mutex<Option<RenderWorkerSupervisor>>>,
-    latest_gen: Arc<AtomicU64>,
-    displayed_gen: u64,
-    worker_pid: Option<u32>,
-    libass_version: Option<u32>,
-
-    preview_image: Option<Arc<RenderImage>>,
-    render_time_us: u64,
-    render_w: u32,
-    render_h: u32,
-    micro_ass_bytes: usize,
-    missing_fonts: Vec<String>,
-    last_error: Option<String>,
-    status_note: String,
-
-    slider_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
-    dragging_slider: Option<SliderKind>,
-
-    text_input: Entity<TextInput>,
+struct RenderJobResult {
+    mode: CompareMode,
+    latest_gen: u64,
+    after: Option<RenderFrameOutput>,
+    before: Option<RenderFrameOutput>,
 }
 
-impl TwinSubPocView {
+pub(crate) struct TwinSubApp {
+    pub(crate) app_state: Arc<AppState>,
+
+    pub(crate) files: Vec<FileSummaryDto>,
+    pub(crate) active_file_id: String,
+    pub(crate) active_event_id: usize,
+    pub(crate) builtin_presets: Vec<PresetV2>,
+    pub(crate) user_presets: Vec<StoredPresetEntry>,
+    pub(crate) system_fonts: Vec<String>,
+    pub(crate) preset: PresetV2,
+    pub(crate) undo_stack: UndoStack,
+
+    pub(crate) theme: ThemeMode,
+    pub(crate) backdrop: BackdropKind,
+    pub(crate) custom_backdrop_path: Option<PathBuf>,
+    pub(crate) compare_mode: CompareMode,
+    pub(crate) split_pct: f32,
+    pub(crate) zoom_focus: bool,
+
+    pub(crate) review_open: bool,
+    pub(crate) review_filter: ReviewFilter,
+    pub(crate) review_query: String,
+    pub(crate) advanced_mode_open: bool,
+    pub(crate) inspector_tab: InspectorTab,
+    pub(crate) advanced_layout_open: bool,
+    pub(crate) font_picker_open: bool,
+    pub(crate) font_query: String,
+    pub(crate) active_color_picker: Option<ColorTarget>,
+    pub(crate) color_picker_hue: f32,
+    pub(crate) color_sv_image: Option<Arc<RenderImage>>,
+    pub(crate) color_hue_image: Option<Arc<RenderImage>>,
+    pub(crate) save_preset_open: bool,
+    pub(crate) import_preset_open: bool,
+    pub(crate) editing_slider: Option<SliderId>,
+
+    pub(crate) font_overrides: HashMap<String, String>,
+    pub(crate) missing_fonts: Vec<String>,
+    pub(crate) dismissed_missing_key: String,
+    pub(crate) crash_notice: Option<String>,
+
+    pub(crate) scanning: bool,
+    pub(crate) scan_progress: Option<ScanProgress>,
+    pub(crate) merge_suggestion: Option<(String, String)>,
+    pub(crate) toast: Option<ToastMessage>,
+    pub(crate) toast_seq: u64,
+    pub(crate) exporting: bool,
+
+    pub(crate) latest_gen: Arc<AtomicU64>,
+    pub(crate) displayed_gen: u64,
+    pub(crate) after_image: Option<Arc<RenderImage>>,
+    pub(crate) before_image: Option<Arc<RenderImage>>,
+    pub(crate) render_time_us: u64,
+    pub(crate) render_w: u32,
+    pub(crate) render_h: u32,
+    pub(crate) micro_ass_bytes: usize,
+    pub(crate) active_overlap_count: usize,
+    pub(crate) last_render_size: (u32, u32),
+
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) dragging: Option<DragInteraction>,
+    pub(crate) slider_bounds: Rc<RefCell<HashMap<SliderId, Bounds<Pixels>>>>,
+    pub(crate) stage_box_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) color_sv_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) color_hue_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) queue_scroll: ScrollHandle,
+    pub(crate) style_scroll: ScrollHandle,
+    pub(crate) right_scroll: ScrollHandle,
+    pub(crate) font_scroll: ScrollHandle,
+    pub(crate) review_scroll: ScrollHandle,
+
+    pub(crate) review_search_input: Entity<TextInput>,
+    pub(crate) font_search_input: Entity<TextInput>,
+    pub(crate) save_preset_input: Entity<TextInput>,
+    pub(crate) import_preset_input: Entity<TextInput>,
+    pub(crate) hex_color_input: Entity<TextInput>,
+    pub(crate) numeric_edit_input: Entity<TextInput>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl TwinSubApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let doc = parse_subtitle_bytes(DEMO_SUBTITLE_ASS.as_bytes(), None, None)
-            .expect("Built-in DEMO_SUBTITLE_ASS must parse cleanly");
-        let selected_styles = doc.recommended_style_names();
-        let dialogue_event_ids = collect_dialogue_ids(&doc);
-        let presets = builtin_presets();
-        let active_preset = presets[0].clone();
-        let (render_w, render_h) = fit_aspect_into_box(
-            doc.ass.play_res.effective_x,
-            doc.ass.play_res.effective_y,
-            PREVIEW_MAX_W,
-            PREVIEW_MAX_H,
-        );
+        let app_state = Arc::new(AppState::new());
+        let init = init_workspace(&app_state).expect("AppState workspace initialization must succeed");
 
-        let text_input = cx.new(|cx| TextInput::new(cx, "在此输入中英文测试微软拼音 IME..."));
+        let theme = ThemeMode::from_pref_str(&init.preferences.theme);
+        let backdrop = match BackdropKind::from_pref_str(&init.preferences.backdrop_id) {
+            BackdropKind::Custom => BackdropKind::Midnight,
+            other => other,
+        };
+        let preset = init
+            .builtin_presets
+            .iter()
+            .find(|p| p.id == init.preferences.last_preset_id)
+            .cloned()
+            .or_else(|| {
+                init.user_presets
+                    .iter()
+                    .find(|e| e.preset.id == init.preferences.last_preset_id)
+                    .map(|e| e.preset.clone())
+            })
+            .unwrap_or_else(|| init.builtin_presets[0].clone());
 
-        let worker = Arc::new(Mutex::new(None));
-        let latest_gen = Arc::new(AtomicU64::new(0));
+        let active_file_id = init
+            .files
+            .first()
+            .map(|f| f.id.clone())
+            .unwrap_or_default();
+        let active_event_id = init
+            .files
+            .first()
+            .and_then(|f| f.events.first())
+            .map(|e| e.id)
+            .unwrap_or(1);
 
-        let mut view = Self {
-            doc,
-            file_name: "演示字幕 · 寂静之海 (双语)".to_string(),
-            file_path: None,
-            selected_styles,
-            dialogue_event_ids,
-            current_event_idx: 0,
-            presets,
-            active_preset_idx: 0,
-            active_preset,
-            worker,
-            latest_gen,
-            displayed_gen: 0,
-            worker_pid: None,
-            libass_version: None,
-            preview_image: None,
-            render_time_us: 0,
-            render_w,
-            render_h,
-            micro_ass_bytes: 0,
+        let light = theme.is_light();
+        let review_search_input = cx.new(|cx| {
+            let mut inp = TextInput::new(cx, "搜索台词或样式...");
+            inp.set_appearance(true, light, cx);
+            inp
+        });
+        let font_search_input = cx.new(|cx| {
+            let mut inp = TextInput::new(cx, "搜索本机字体...");
+            inp.set_appearance(true, light, cx);
+            inp
+        });
+        let save_preset_input = cx.new(|cx| {
+            let mut inp = TextInput::new(cx, "输入预设名称");
+            inp.set_appearance(true, light, cx);
+            inp
+        });
+        let import_preset_input = cx.new(|cx| {
+            let mut inp = TextInput::new(cx, "粘贴 JSON 或 TWINSUB2:...");
+            inp.set_appearance(false, light, cx);
+            inp
+        });
+        let hex_color_input = cx.new(|cx| {
+            let mut inp = TextInput::new(cx, "#FFFFFF");
+            inp.set_appearance(true, light, cx);
+            inp
+        });
+        let numeric_edit_input = cx.new(|cx| {
+            let mut inp = TextInput::new(cx, "数值");
+            inp.set_appearance(true, light, cx);
+            inp
+        });
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &review_search_input,
+            window,
+            |this, _, ev: &TextInputEvent, _, cx| {
+                if let TextInputEvent::Change(s) = ev {
+                    this.review_query = s.clone();
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &font_search_input,
+            window,
+            |this, _, ev: &TextInputEvent, _, cx| {
+                match ev {
+                    TextInputEvent::Change(s) => {
+                        this.font_query = s.clone();
+                        cx.notify();
+                    }
+                    TextInputEvent::Escape => {
+                        this.font_picker_open = false;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &save_preset_input,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| match ev {
+                TextInputEvent::Submit(name) => {
+                    this.save_user_preset(name.clone(), window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.save_preset_open = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &import_preset_input,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| match ev {
+                TextInputEvent::Submit(text) => {
+                    this.import_preset_from_text(text, window, cx);
+                }
+                TextInputEvent::Escape => {
+                    this.import_preset_open = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &hex_color_input,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| {
+                let Some(target) = this.active_color_picker else {
+                    return;
+                };
+                match ev {
+                    TextInputEvent::Change(s) => {
+                        if let Some((r, g, b)) = parse_hex_rgb(s) {
+                            let hex = rgb_to_hex(r, g, b);
+                            let (h, _, _) = rgb_to_hsv(r, g, b);
+                            this.set_color_hex_keep_input(target, hex, h, window, cx);
+                        }
+                    }
+                    TextInputEvent::Submit(s) => {
+                        if let Some((r, g, b)) = parse_hex_rgb(s) {
+                            let hex = rgb_to_hex(r, g, b);
+                            this.set_color_hex(target, hex, window, cx);
+                        }
+                    }
+                    TextInputEvent::Escape => {
+                        this.active_color_picker = None;
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &numeric_edit_input,
+            window,
+            |this, _, ev: &TextInputEvent, window, cx| match ev {
+                TextInputEvent::Submit(s) => {
+                    if let Some(id) = this.editing_slider.take() {
+                        if let Ok(val) = s.trim().parse::<f32>() {
+                            let prev = this.preset.clone();
+                            id.set(&mut this.preset, val);
+                            if this.preset != prev {
+                                this.undo_stack.push(prev);
+                                this.request_render(window, cx);
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Escape => {
+                    this.editing_slider = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+
+        let mut app = Self {
+            app_state,
+            files: init.files,
+            active_file_id,
+            active_event_id,
+            builtin_presets: init.builtin_presets,
+            user_presets: init.user_presets,
+            system_fonts: init.system_fonts,
+            preset,
+            undo_stack: UndoStack::new(),
+            theme,
+            backdrop,
+            custom_backdrop_path: None,
+            compare_mode: CompareMode::After,
+            split_pct: 50.0,
+            zoom_focus: false,
+            review_open: false,
+            review_filter: ReviewFilter::NeedsConfirmation,
+            review_query: String::new(),
+            advanced_mode_open: false,
+            inspector_tab: InspectorTab::Chinese,
+            advanced_layout_open: false,
+            font_picker_open: false,
+            font_query: String::new(),
+            active_color_picker: None,
+            color_picker_hue: 0.0,
+            color_sv_image: None,
+            color_hue_image: build_color_hue_bar_image(),
+            save_preset_open: false,
+            import_preset_open: false,
+            editing_slider: None,
+            font_overrides: HashMap::new(),
             missing_fonts: Vec::new(),
-            last_error: None,
-            status_note: "正在初始化 libass Worker...".to_string(),
-            slider_bounds: Rc::new(RefCell::new([None, None, None])),
-            dragging_slider: None,
-            text_input,
+            dismissed_missing_key: String::new(),
+            crash_notice: None,
+            scanning: false,
+            scan_progress: None,
+            merge_suggestion: None,
+            toast: None,
+            toast_seq: 0,
+            exporting: false,
+            latest_gen: Arc::new(AtomicU64::new(0)),
+            displayed_gen: 0,
+            after_image: None,
+            before_image: None,
+            render_time_us: 0,
+            render_w: NORMAL_MAX_W,
+            render_h: NORMAL_MAX_H,
+            micro_ass_bytes: 0,
+            active_overlap_count: 1,
+            last_render_size: (0, 0),
+            focus_handle: cx.focus_handle(),
+            dragging: None,
+            slider_bounds: Rc::new(RefCell::new(HashMap::new())),
+            stage_box_bounds: Rc::new(RefCell::new(None)),
+            color_sv_bounds: Rc::new(RefCell::new(None)),
+            color_hue_bounds: Rc::new(RefCell::new(None)),
+            queue_scroll: ScrollHandle::new(),
+            style_scroll: ScrollHandle::new(),
+            right_scroll: ScrollHandle::new(),
+            font_scroll: ScrollHandle::new(),
+            review_scroll: ScrollHandle::new(),
+            review_search_input,
+            font_search_input,
+            save_preset_input,
+            import_preset_input,
+            hex_color_input,
+            numeric_edit_input,
+            _subscriptions: subs,
         };
 
-        view.request_render(window, cx);
-        view
+        app.request_render(window, cx);
+        app
     }
 
-    fn current_event_id(&self) -> Option<usize> {
-        self.dialogue_event_ids.get(self.current_event_idx).copied()
+    pub(crate) fn active_file(&self) -> Option<&FileSummaryDto> {
+        self.files.iter().find(|f| f.id == self.active_file_id)
     }
 
-    fn request_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(event_id) = self.current_event_id() else {
-            self.last_error = None;
-            self.micro_ass_bytes = 0;
-            if let Some(old) = self.preview_image.take() {
+    fn current_stage_metrics(&self, window: &Window) -> (f32, f32, u32, u32) {
+        let vp = window.viewport_size();
+        let avail_w = (vp.width.as_f32() - 236.0 - 300.0 - 32.0).max(160.0);
+        let avail_h = (vp.height.as_f32() - 46.0 - 40.0 - 42.0 - 10.0).max(160.0);
+        let (prx, pry) = self
+            .active_file()
+            .map(|f| (f.play_res.effective_x, f.play_res.effective_y))
+            .unwrap_or((1920, 1080));
+        let (box_w, box_h) = fit_stage_box(prx, pry, avail_w, avail_h);
+        let (rw, rh) = compute_preview_render_size(
+            prx,
+            pry,
+            box_w,
+            box_h,
+            window.scale_factor(),
+            self.zoom_focus,
+        );
+        (box_w, box_h, rw, rh)
+    }
+
+    fn persist_preferences(&self) {
+        let prefs = AppPreferences {
+            last_preset_id: self.preset.id.clone(),
+            theme: self.theme.as_pref_str().to_string(),
+            backdrop_id: match self.backdrop {
+                BackdropKind::Custom => "midnight".to_string(),
+                b => b.as_pref_str().to_string(),
+            },
+        };
+        let _ = self.app_state.preset_store.save_preferences(&prefs);
+    }
+
+    fn sync_file_summary(&mut self, updated: FileSummaryDto) {
+        if let Some(slot) = self.files.iter_mut().find(|f| f.id == updated.id) {
+            *slot = updated;
+        }
+    }
+
+    fn persist_active_scope(&self) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let excluded: Vec<usize> = file
+            .events
+            .iter()
+            .filter(|e| e.excluded)
+            .map(|e| e.id)
+            .collect();
+        let overrides: HashMap<usize, bool> = file
+            .events
+            .iter()
+            .filter_map(|e| e.order_override.map(|v| (e.id, v)))
+            .collect();
+        if let Ok(mut ws) = self.app_state.workspace.lock() {
+            let _ = ws.update_file_scope(
+                &file.id,
+                file.selected_styles.clone(),
+                excluded,
+                overrides,
+                file.mode,
+            );
+        }
+    }
+
+    pub(crate) fn show_toast(
+        &mut self,
+        kind: ToastKind,
+        text: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let id = self.toast_seq;
+        self.toast = Some(ToastMessage {
+            id,
+            kind,
+            text: text.into(),
+        });
+        cx.notify();
+
+        let timer = cx
+            .background_executor()
+            .timer(Duration::from_millis(3600));
+        cx.spawn_in(window, async move |this, cx| {
+            timer.await;
+            let _ = cx.update(|_, app| {
+                if let Some(entity) = this.upgrade() {
+                    entity.update(app, |view, cx| {
+                        if view.toast.as_ref().is_some_and(|t| t.id == id) {
+                            view.toast = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn request_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file().filter(|f| f.loaded).cloned() else {
+            if let Some(old) = self.after_image.take() {
+                let _ = window.drop_image(old);
+            }
+            if let Some(old) = self.before_image.take() {
                 let _ = window.drop_image(old);
             }
             cx.notify();
             return;
         };
 
-        let (width, height) = fit_aspect_into_box(
-            self.doc.ass.play_res.effective_x,
-            self.doc.ass.play_res.effective_y,
-            PREVIEW_MAX_W,
-            PREVIEW_MAX_H,
-        );
-        self.render_w = width;
-        self.render_h = height;
-
-        let Some(ev) = self.doc.ass.find_event(event_id) else {
-            return;
-        };
-        let timestamp_ms = (ev.time.start.to_ms() + ev.time.duration_cs() as u64 * 5) as i64;
-        let opts = ConvertOptions {
-            mode: TransformMode::Normal,
-            selected_styles: Some(self.selected_styles.clone()),
-            ..ConvertOptions::default()
-        };
-        let Some(micro) = build_micro_ass_for_event(&self.doc, event_id, &self.active_preset, &opts)
+        let Some(event_id) = file
+            .events
+            .iter()
+            .find(|e| e.id == self.active_event_id)
+            .or_else(|| file.events.first())
+            .map(|e| e.id)
         else {
-            self.last_error = Some("生成 Micro-ASS 失败".to_string());
+            if let Some(old) = self.after_image.take() {
+                let _ = window.drop_image(old);
+            }
+            if let Some(old) = self.before_image.take() {
+                let _ = window.drop_image(old);
+            }
             cx.notify();
             return;
         };
+        self.active_event_id = event_id;
 
-        let generation = self.latest_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let ass_utf8 = micro.ass_text.into_bytes();
-        let micro_ass_bytes = micro.byte_len;
-        let worker_arc = Arc::clone(&self.worker);
+        let (_, _, width, height) = self.current_stage_metrics(window);
+        self.last_render_size = (width, height);
+        let mode = self.compare_mode;
+
+        // Reserve monotonic consecutive generations so split mode never triggers superseding race.
+        let gen_first = self.latest_gen.fetch_add(2, Ordering::SeqCst) + 1;
+        let gen_second = gen_first + 1;
+
+        let excluded_events: Vec<usize> = file
+            .events
+            .iter()
+            .filter(|e| e.excluded)
+            .map(|e| e.id)
+            .collect();
+        let order_overrides: HashMap<usize, bool> = file
+            .events
+            .iter()
+            .filter_map(|e| e.order_override.map(|v| (e.id, v)))
+            .collect();
+        let preview_preset = effective_preview_preset(&self.preset, &self.font_overrides);
+        let app_state = Arc::clone(&self.app_state);
         let latest_gen = Arc::clone(&self.latest_gen);
 
         let bg_task = cx.background_executor().spawn(async move {
-            if generation < latest_gen.load(Ordering::SeqCst) {
-                return Ok::<Option<RenderOutput>, String>(None);
+            if latest_gen.load(Ordering::SeqCst) > gen_second {
+                return Ok::<Option<RenderJobResult>, String>(None);
             }
 
-            let mut guard = worker_arc
-                .lock()
-                .map_err(|_| "Worker 锁已损坏".to_string())?;
-
-            if guard.is_none() {
-                let config = WorkerConfig {
-                    initial_slot_pixels: (PREVIEW_MAX_W as usize) * (PREVIEW_MAX_H as usize),
-                    initial_font_index: Some(SystemFontIndex::load_system()),
-                    ..WorkerConfig::default()
-                };
-                let sup = RenderWorkerSupervisor::new(config).map_err(|e| e.to_string())?;
-                *guard = Some(sup);
-            }
-
-            if generation < latest_gen.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-
-            let sup = guard.as_mut().unwrap();
-            sup.publish_latest_generation(generation);
-            let frame = sup
-                .render_frame_dirty_straight_rgba(
-                    generation,
-                    &RenderFrameRequest {
+            let run_variant = |generation: u64, variant: &str| -> Result<RenderFrameOutput, String> {
+                let rendered = render_preview_frame_dirty(
+                    PreviewRenderRequest {
+                        generation,
+                        file_id: file.id.clone(),
+                        event_id,
+                        variant: variant.to_string(),
                         width,
                         height,
-                        timestamp_ms,
-                        ass_utf8,
+                        preset: preview_preset.clone(),
+                        selected_styles: file.selected_styles.clone(),
+                        excluded_events: excluded_events.clone(),
+                        order_overrides: order_overrides.clone(),
+                        mode: file.mode,
                         refresh_fonts: false,
-                        crop_rect: None,
                     },
-                )
-                .map_err(|e| e.to_string())?;
+                    &app_state,
+                )?;
+                let m = rendered.meta;
+                let image = dirty_straight_rgba_to_render_image(
+                    m.canvas_width,
+                    m.canvas_height,
+                    m.dirty_x,
+                    m.dirty_y,
+                    m.dirty_width,
+                    m.dirty_height,
+                    &rendered.dirty_straight_rgba,
+                );
+                Ok(RenderFrameOutput {
+                    generation: m.generation,
+                    width: m.canvas_width,
+                    height: m.canvas_height,
+                    render_time_us: m.render_time_us,
+                    micro_ass_bytes: m.micro_ass_bytes,
+                    active_count: m.active_count,
+                    missing_fonts: m.missing_fonts,
+                    recovered_from_crash: m.recovered_from_crash,
+                    image,
+                })
+            };
 
-            let worker_pid = sup.worker_pid();
-            let libass_version = sup.libass_version();
-            drop(guard);
-
-            // GPUI RenderImage expects straight BGRA bytes (channel 0 and 2 swapped from RGBA).
-            let full_w = frame.width as usize;
-            let full_h = frame.height as usize;
-            let mut bgra = vec![0u8; full_w * full_h * 4];
-            if let Some(rect) = frame.dirty_rect.filter(|r| !r.is_empty()) {
-                let rw = rect.width as usize;
-                let rh = rect.height as usize;
-                let x0 = rect.x as usize;
-                let y0 = rect.y as usize;
-                let full_stride = full_w * 4;
-                let dirty_stride = rw * 4;
-                for dy in 0..rh {
-                    if y0 + dy >= full_h {
-                        break;
+            let (after, before) = match mode {
+                CompareMode::After => (Some(run_variant(gen_first, "after")?), None),
+                CompareMode::Before => (None, Some(run_variant(gen_first, "before")?)),
+                CompareMode::Split => {
+                    let a = run_variant(gen_first, "after")?;
+                    if latest_gen.load(Ordering::SeqCst) > gen_second {
+                        return Ok(None);
                     }
-                    let src_start = dy * dirty_stride;
-                    let src_end = src_start + dirty_stride;
-                    if src_end > frame.dirty_straight_rgba.len() {
-                        break;
-                    }
-                    let dst_row_start = (y0 + dy) * full_stride + x0 * 4;
-                    let copy_w = rw.min(full_w.saturating_sub(x0));
-                    for dx in 0..copy_w {
-                        let s = src_start + dx * 4;
-                        let d = dst_row_start + dx * 4;
-                        let r = frame.dirty_straight_rgba[s];
-                        let g = frame.dirty_straight_rgba[s + 1];
-                        let b = frame.dirty_straight_rgba[s + 2];
-                        let a = frame.dirty_straight_rgba[s + 3];
-                        bgra[d] = b;
-                        bgra[d + 1] = g;
-                        bgra[d + 2] = r;
-                        bgra[d + 3] = a;
-                    }
+                    let b = run_variant(gen_second, "before")?;
+                    (Some(a), Some(b))
                 }
-            }
+            };
 
-            Ok(Some(RenderOutput {
-                generation: frame.generation,
-                width: frame.width,
-                height: frame.height,
-                render_time_us: frame.render_time_us,
-                micro_ass_bytes,
-                bgra,
-                missing_fonts: frame.missing_fonts,
-                worker_pid,
-                libass_version,
-                recovered_from_crash: frame.recovered_from_crash,
+            Ok(Some(RenderJobResult {
+                mode,
+                latest_gen: match mode {
+                    CompareMode::Split => gen_second,
+                    _ => gen_first,
+                },
+                after,
+                before,
             }))
         });
 
@@ -349,46 +629,87 @@ impl TwinSubPocView {
                 let Some(entity) = this.upgrade() else {
                     return;
                 };
-                entity.update(app, |view, cx| {
-                    match res {
-                        Ok(Some(out)) => {
-                            if out.generation < view.displayed_gen {
-                                return;
+                entity.update(app, |view, cx| match res {
+                    Ok(Some(job)) => {
+                        if job.latest_gen < view.displayed_gen {
+                            if let Some(a) = job.after.and_then(|o| o.image) {
+                                let _ = window.drop_image(a);
                             }
-                            view.displayed_gen = out.generation;
-                            view.render_time_us = out.render_time_us;
-                            view.render_w = out.width;
-                            view.render_h = out.height;
-                            view.micro_ass_bytes = out.micro_ass_bytes;
-                            view.missing_fonts = out.missing_fonts;
-                            view.worker_pid = out.worker_pid;
-                            view.libass_version = out.libass_version;
-                            view.last_error = None;
-                            if out.recovered_from_crash {
-                                view.status_note = "Worker 已崩溃自愈并恢复渲染".to_string();
-                            } else if let Some(pid) = out.worker_pid {
-                                view.status_note = format!("Worker PID {pid} 运行中");
+                            if let Some(b) = job.before.and_then(|o| o.image) {
+                                let _ = window.drop_image(b);
                             }
+                            return;
+                        }
+                        view.displayed_gen = job.latest_gen;
+                        if job.mode == CompareMode::After {
+                            if let Some(old) = view.before_image.take() {
+                                let _ = window.drop_image(old);
+                            }
+                        } else if job.mode == CompareMode::Before {
+                            if let Some(old) = view.after_image.take() {
+                                let _ = window.drop_image(old);
+                            }
+                        }
 
-                            if let Some(rgba_buf) =
-                                RgbaImage::from_raw(out.width, out.height, out.bgra)
-                            {
-                                let frame = Frame::new(rgba_buf);
-                                let new_img = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
-                                if let Some(old_img) = view.preview_image.replace(new_img) {
-                                    let _ = window.drop_image(old_img);
+                        if let Some(a) = job.after {
+                            view.render_time_us = a.render_time_us;
+                            view.render_w = a.width;
+                            view.render_h = a.height;
+                            view.micro_ass_bytes = a.micro_ass_bytes;
+                            view.active_overlap_count = a.active_count;
+                            if a.recovered_from_crash {
+                                view.crash_notice = Some(
+                                    "渲染子进程已自动隔离重启，主界面与编辑状态 100% 安全。"
+                                        .to_string(),
+                                );
+                            } else {
+                                view.crash_notice = None;
+                            }
+                            let key = a.missing_fonts.join("|");
+                            if key != view.dismissed_missing_key {
+                                view.missing_fonts = a.missing_fonts;
+                            }
+                            match a.image {
+                                Some(img) => {
+                                    if let Some(old) = view.after_image.replace(img) {
+                                        let _ = window.drop_image(old);
+                                    }
+                                }
+                                None => {
+                                    if let Some(old) = view.after_image.take() {
+                                        let _ = window.drop_image(old);
+                                    }
                                 }
                             }
-                            cx.notify();
                         }
-                        Ok(None) => {
-                            // Superseded by a newer request; keep current frame.
-                        }
-                        Err(err) => {
-                            if !err.contains("superseded") {
-                                view.last_error = Some(err);
-                                cx.notify();
+                        if let Some(b) = job.before {
+                            if job.mode == CompareMode::Before {
+                                view.render_time_us = b.render_time_us;
+                                view.render_w = b.width;
+                                view.render_h = b.height;
+                                view.micro_ass_bytes = b.micro_ass_bytes;
+                                view.active_overlap_count = b.active_count;
                             }
+                            match b.image {
+                                Some(img) => {
+                                    if let Some(old) = view.before_image.replace(img) {
+                                        let _ = window.drop_image(old);
+                                    }
+                                }
+                                None => {
+                                    if let Some(old) = view.before_image.take() {
+                                        let _ = window.drop_image(old);
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if !err.contains("superseded") {
+                            view.crash_notice = Some(format!("预览渲染提示：{err}"));
+                            cx.notify();
                         }
                     }
                 });
@@ -397,39 +718,211 @@ impl TwinSubPocView {
         .detach();
     }
 
-    fn open_subtitle_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dialog_task = cx.background_executor().spawn(async move {
+    pub(crate) fn set_compare_mode(
+        &mut self,
+        mode: CompareMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compare_mode != mode {
+            self.compare_mode = mode;
+            self.request_render(window, cx);
+        }
+    }
+
+    pub(crate) fn toggle_zoom_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_focus = !self.zoom_focus;
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn set_backdrop(&mut self, kind: BackdropKind, cx: &mut Context<Self>) {
+        self.backdrop = kind;
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_theme(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.theme = self.theme.toggle();
+        let light = self.theme.is_light();
+        self.review_search_input
+            .update(cx, |i, cx| i.set_appearance(true, light, cx));
+        self.font_search_input
+            .update(cx, |i, cx| i.set_appearance(true, light, cx));
+        self.save_preset_input
+            .update(cx, |i, cx| i.set_appearance(true, light, cx));
+        self.import_preset_input
+            .update(cx, |i, cx| i.set_appearance(false, light, cx));
+        self.hex_color_input
+            .update(cx, |i, cx| i.set_appearance(true, light, cx));
+        self.numeric_edit_input
+            .update(cx, |i, cx| i.set_appearance(true, light, cx));
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    pub(crate) fn perform_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.undo_stack.undo(&mut self.preset) {
+            self.persist_preferences();
+            self.request_render(window, cx);
+        }
+    }
+
+    pub(crate) fn perform_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.undo_stack.redo(&mut self.preset) {
+            self.persist_preferences();
+            self.request_render(window, cx);
+        }
+    }
+
+    pub(crate) fn apply_preset(
+        &mut self,
+        next: PresetV2,
+        record_undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if record_undo {
+            self.undo_stack.push(self.preset.clone());
+        }
+        self.font_overrides.clear();
+        self.dismissed_missing_key.clear();
+        self.preset = next;
+        self.persist_preferences();
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn save_user_preset(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut p = self.preset.clone();
+        p.name = trimmed.to_string();
+        p.id = format!(
+            "user-{}",
+            &self.toast_seq.wrapping_add(1).to_string()
+        );
+        match self.app_state.preset_store.save_user_preset(None, p) {
+            Ok(saved) => {
+                self.preset = saved.preset.clone();
+                self.user_presets = self.app_state.preset_store.list_user_presets();
+                self.save_preset_open = false;
+                self.persist_preferences();
+                self.show_toast(
+                    ToastKind::Success,
+                    format!("已保存预设「{}」", saved.preset.name),
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(ToastKind::Error, format!("保存失败：{err}"), window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn delete_user_preset(
+        &mut self,
+        storage_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.app_state.preset_store.delete_user_preset(storage_id) {
+            Ok(()) => {
+                self.user_presets = self.app_state.preset_store.list_user_presets();
+                self.show_toast(ToastKind::Info, "已删除个人预设", window, cx);
+            }
+            Err(err) => {
+                self.show_toast(ToastKind::Error, format!("删除失败：{err}"), window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn copy_share_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match encode_share_code(&self.preset) {
+            Ok(code) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(code));
+                self.show_toast(
+                    ToastKind::Success,
+                    "已复制 TWINSUB2: 分享码到剪贴板",
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(ToastKind::Error, format!("生成失败：{err}"), window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn import_preset_from_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() {
+            return;
+        }
+        match self.app_state.preset_store.import_preset_text(text) {
+            Ok((p, diags)) => {
+                let msg = if diags.is_empty() {
+                    format!("已导入预设「{}」", p.name)
+                } else {
+                    format!("已兼容迁移 v1 预设「{}」", p.name)
+                };
+                self.import_preset_open = false;
+                self.import_preset_input
+                    .update(cx, |inp, cx| inp.set_content("", cx));
+                self.apply_preset(p, true, window, cx);
+                self.show_toast(ToastKind::Success, msg, window, cx);
+            }
+            Err(err) => {
+                self.show_toast(ToastKind::Error, format!("导入失败：{err}"), window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn import_preset_file_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.background_executor().spawn(async move {
             rfd::FileDialog::new()
-                .set_title("打开字幕文件")
-                .add_filter("字幕文件", &["ass", "ssa", "srt", "vtt"])
+                .set_title("选择预设 JSON 文件")
+                .add_filter("JSON 预设", &["json"])
                 .pick_file()
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Some(path) = dialog_task.await else {
-                return;
-            };
+            let Some(path) = task.await else { return };
             let _ = cx.update(|window, app| {
-                let Some(entity) = this.upgrade() else {
-                    return;
-                };
-                entity.update(app, |view, cx| match parse_subtitle_file(&path, None) {
-                    Ok(doc) => {
-                        view.file_name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.display().to_string());
-                        view.selected_styles = doc.recommended_style_names();
-                        view.dialogue_event_ids = collect_dialogue_ids(&doc);
-                        view.current_event_idx = 0;
-                        view.doc = doc;
-                        view.file_path = Some(path);
-                        view.status_note = format!("已载入 {}", view.file_name);
-                        view.last_error = None;
-                        view.request_render(window, cx);
-                    }
-                    Err(err) => {
-                        view.last_error = Some(format!("解析失败: {err}"));
-                        cx.notify();
+                let Some(entity) = this.upgrade() else { return };
+                entity.update(app, |view, cx| {
+                    match import_preset_file(&path.display().to_string(), &view.app_state) {
+                        Ok(res) => {
+                            let msg = if res.diagnostics.is_empty() {
+                                format!("已导入预设「{}」", res.preset.name)
+                            } else {
+                                format!("已兼容迁移 v1 预设「{}」", res.preset.name)
+                            };
+                            view.import_preset_open = false;
+                            view.apply_preset(res.preset, true, window, cx);
+                            view.show_toast(ToastKind::Success, msg, window, cx);
+                        }
+                        Err(err) => {
+                            view.show_toast(
+                                ToastKind::Error,
+                                format!("导入失败：{err}"),
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 });
             });
@@ -437,70 +930,628 @@ impl TwinSubPocView {
         .detach();
     }
 
-    fn export_ass_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let default_name = match &self.file_path {
-            Some(p) => {
-                let stem = p
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "subtitle".to_string());
-                format!("{stem}.twinsub.ass")
-            }
-            None => "demo.twinsub.ass".to_string(),
-        };
-        let parent_dir = self
-            .file_path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(|p| p.to_path_buf());
-        let src_path = self.file_path.clone();
+    pub(crate) fn dismiss_missing_fonts(&mut self, cx: &mut Context<Self>) {
+        self.dismissed_missing_key = self.missing_fonts.join("|");
+        self.missing_fonts.clear();
+        cx.notify();
+    }
 
-        let dialog_task = cx.background_executor().spawn(async move {
-            let mut dialog = rfd::FileDialog::new()
-                .set_title("导出 ASS 字幕")
-                .add_filter("ASS 字幕", &["ass"])
-                .set_file_name(default_name);
-            if let Some(parent) = parent_dir {
-                dialog = dialog.set_directory(parent);
+    pub(crate) fn refresh_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app_state = Arc::clone(&self.app_state);
+        let task = cx
+            .background_executor()
+            .spawn(async move { refresh_system_fonts(&app_state) });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = cx.update(|window, app| {
+                let Some(entity) = this.upgrade() else { return };
+                entity.update(app, |view, cx| match res {
+                    Ok(families) => {
+                        let cnt = families.len();
+                        view.system_fonts = families;
+                        view.dismissed_missing_key.clear();
+                        view.show_toast(
+                            ToastKind::Success,
+                            format!("已热刷新系统字体（{cnt} 个字体族）"),
+                            window,
+                            cx,
+                        );
+                        view.request_render(window, cx);
+                    }
+                    Err(err) => {
+                        view.show_toast(ToastKind::Error, format!("刷新失败：{err}"), window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn step_event(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.events.is_empty() {
+            return;
+        }
+        let cur = file
+            .events
+            .iter()
+            .position(|e| e.id == self.active_event_id)
+            .unwrap_or(0) as isize;
+        let next_idx = (cur + delta).clamp(0, file.events.len() as isize - 1) as usize;
+        let next_id = file.events[next_idx].id;
+        if next_id != self.active_event_id {
+            self.active_event_id = next_id;
+            self.request_render(window, cx);
+        }
+    }
+
+    pub(crate) fn select_file(
+        &mut self,
+        file_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fid = file_id.to_string();
+        match select_and_load_file(&fid, &self.app_state) {
+            Ok(summary) => {
+                self.active_event_id = summary.events.first().map(|e| e.id).unwrap_or(1);
+                self.active_file_id = summary.id.clone();
+                self.sync_file_summary(summary);
+                self.dismissed_missing_key.clear();
+                self.request_render(window, cx);
             }
-            dialog.save_file()
+            Err(err) => {
+                if let Some(slot) = self.files.iter_mut().find(|f| f.id == fid) {
+                    slot.load_error = Some(err.clone());
+                }
+                self.show_toast(ToastKind::Error, format!("加载失败：{err}"), window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn remove_file(
+        &mut self,
+        file_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(mut ws) = self.app_state.workspace.lock() {
+            ws.remove_file(file_id);
+        }
+        self.files.retain(|f| f.id != file_id);
+        if self.active_file_id == file_id {
+            if let Some(first) = self.files.first() {
+                let next_id = first.id.clone();
+                self.select_file(&next_id, window, cx);
+            } else {
+                self.active_file_id.clear();
+                self.request_render(window, cx);
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_style_scope(
+        &mut self,
+        style_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(f) = self.files.iter_mut().find(|f| f.id == self.active_file_id) {
+            if let Some(pos) = f.selected_styles.iter().position(|s| s == style_name) {
+                f.selected_styles.remove(pos);
+            } else {
+                f.selected_styles.push(style_name.to_string());
+            }
+        }
+        self.persist_active_scope();
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn apply_recommended_styles(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(f) = self.files.iter_mut().find(|f| f.id == self.active_file_id) {
+            f.selected_styles = f
+                .style_recommendations
+                .iter()
+                .filter(|r| r.recommended)
+                .map(|r| r.style_name.clone())
+                .collect();
+        }
+        self.persist_active_scope();
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn select_all_styles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.files.iter_mut().find(|f| f.id == self.active_file_id) {
+            f.selected_styles = f
+                .style_recommendations
+                .iter()
+                .map(|r| r.style_name.clone())
+                .collect();
+        }
+        self.persist_active_scope();
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn clear_selected_styles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.files.iter_mut().find(|f| f.id == self.active_file_id) {
+            f.selected_styles.clear();
+        }
+        self.persist_active_scope();
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn toggle_force_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.files.iter_mut().find(|f| f.id == self.active_file_id) {
+            f.mode = if f.mode == TransformMode::Force {
+                TransformMode::Normal
+            } else {
+                TransformMode::Force
+            };
+        }
+        self.persist_active_scope();
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn toggle_event_excluded(
+        &mut self,
+        event_id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(f) = self.files.iter_mut().find(|f| f.id == self.active_file_id) {
+            if let Some(ev) = f.events.iter_mut().find(|e| e.id == event_id) {
+                ev.excluded = !ev.excluded;
+            }
+        }
+        self.persist_active_scope();
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn cycle_event_order_override(
+        &mut self,
+        event_id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(f) = self.files.iter_mut().find(|f| f.id == self.active_file_id) {
+            if let Some(ev) = f.events.iter_mut().find(|e| e.id == event_id) {
+                ev.order_override = match ev.order_override {
+                    None => Some(true),
+                    Some(true) => Some(false),
+                    Some(false) => None,
+                };
+            }
+        }
+        self.persist_active_scope();
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn set_lang_font(
+        &mut self,
+        is_zh: bool,
+        font: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.undo_stack.push(self.preset.clone());
+        if is_zh {
+            self.preset.chinese.font = font;
+        } else {
+            self.preset.english.font = font;
+        }
+        self.font_picker_open = false;
+        self.font_query.clear();
+        self.font_search_input
+            .update(cx, |inp, cx| inp.set_content("", cx));
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn toggle_lang_bold(
+        &mut self,
+        is_zh: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.undo_stack.push(self.preset.clone());
+        if is_zh {
+            self.preset.chinese.bold = !self.preset.chinese.bold;
+        } else {
+            self.preset.english.bold = !self.preset.english.bold;
+        }
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn toggle_lang_italic(
+        &mut self,
+        is_zh: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.undo_stack.push(self.preset.clone());
+        if is_zh {
+            self.preset.chinese.italic = !self.preset.chinese.italic;
+        } else {
+            self.preset.english.italic = !self.preset.english.italic;
+        }
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn set_chinese_first(
+        &mut self,
+        zh_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preset.layout.chinese_first != zh_first {
+            self.undo_stack.push(self.preset.clone());
+            self.preset.layout.chinese_first = zh_first;
+            self.request_render(window, cx);
+        }
+    }
+
+    pub(crate) fn toggle_background_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.undo_stack.push(self.preset.clone());
+        self.preset.layout.background_box.enabled = !self.preset.layout.background_box.enabled;
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn set_output_mode(
+        &mut self,
+        mode: OutputMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preset.layout.output_mode != mode {
+            self.undo_stack.push(self.preset.clone());
+            self.preset.layout.output_mode = mode;
+            self.request_render(window, cx);
+        }
+    }
+
+    pub(crate) fn begin_numeric_edit(
+        &mut self,
+        id: SliderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let val = id.get(&self.preset);
+        let text = if id.step() < 1.0 {
+            format!("{val:.1}")
+        } else {
+            format!("{val:.0}")
+        };
+        self.editing_slider = Some(id);
+        self.numeric_edit_input.update(cx, |inp, cx| {
+            inp.set_content(text, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_color_picker(
+        &mut self,
+        target: ColorTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_color_picker == Some(target) {
+            self.active_color_picker = None;
+            if let Some(old) = self.color_sv_image.take() {
+                let _ = window.drop_image(old);
+            }
+            cx.notify();
+            return;
+        }
+        self.font_picker_open = false;
+        self.active_color_picker = Some(target);
+        let hex = target.get_hex(&self.preset).to_string();
+        let (r, g, b) = parse_hex_rgb(&hex).unwrap_or((255, 255, 255));
+        let (h, _, _) = rgb_to_hsv(r, g, b);
+        self.color_picker_hue = h;
+        if let Some(sv) = build_color_sv_image(h) {
+            if let Some(old) = self.color_sv_image.replace(sv) {
+                let _ = window.drop_image(old);
+            }
+        }
+        self.hex_color_input
+            .update(cx, |inp, cx| inp.set_content(hex, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn set_color_hex(
+        &mut self,
+        target: ColorTarget,
+        hex: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let upper = hex.to_ascii_uppercase();
+        if target.get_hex(&self.preset) != upper {
+            self.undo_stack.push(self.preset.clone());
+            target.set_hex(&mut self.preset, upper.clone());
+            if let Some((r, g, b)) = parse_hex_rgb(&upper) {
+                let (h, _, _) = rgb_to_hsv(r, g, b);
+                self.color_picker_hue = h;
+                if self.active_color_picker == Some(target) {
+                    if let Some(sv) = build_color_sv_image(h) {
+                        if let Some(old) = self.color_sv_image.replace(sv) {
+                            let _ = window.drop_image(old);
+                        }
+                    }
+                    self.hex_color_input
+                        .update(cx, |inp, cx| inp.set_content(upper, cx));
+                }
+            }
+            self.request_render(window, cx);
+        }
+    }
+
+    fn set_color_hex_keep_input(
+        &mut self,
+        target: ColorTarget,
+        hex: String,
+        hue: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target.get_hex(&self.preset) != hex {
+            target.set_hex(&mut self.preset, hex);
+            self.color_picker_hue = hue;
+            if let Some(sv) = build_color_sv_image(hue) {
+                if let Some(old) = self.color_sv_image.replace(sv) {
+                    let _ = window.drop_image(old);
+                }
+            }
+            self.request_render(window, cx);
+        }
+    }
+
+    pub(crate) fn update_color_sv_from_pos(
+        &mut self,
+        target: ColorTarget,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = *self.color_sv_bounds.borrow() else {
+            return;
+        };
+        let s = ((pos.x.as_f32() - bounds.left().as_f32()) / bounds.size.width.as_f32().max(1.0))
+            .clamp(0.0, 1.0);
+        let v = (1.0
+            - (pos.y.as_f32() - bounds.top().as_f32()) / bounds.size.height.as_f32().max(1.0))
+        .clamp(0.0, 1.0);
+        let (r, g, b) = hsv_to_rgb(self.color_picker_hue, s, v);
+        let hex = rgb_to_hex(r, g, b);
+        target.set_hex(&mut self.preset, hex.clone());
+        self.hex_color_input
+            .update(cx, |inp, cx| inp.set_content(hex, cx));
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn update_color_hue_from_x(
+        &mut self,
+        target: ColorTarget,
+        x: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = *self.color_hue_bounds.borrow() else {
+            return;
+        };
+        let ratio = ((x.as_f32() - bounds.left().as_f32()) / bounds.size.width.as_f32().max(1.0))
+            .clamp(0.0, 1.0);
+        let h = ratio * 360.0;
+        self.color_picker_hue = h;
+        let (r, g, b) = parse_hex_rgb(target.get_hex(&self.preset)).unwrap_or((255, 255, 255));
+        let (_, s, v) = rgb_to_hsv(r, g, b);
+        let (nr, ng, nb) = hsv_to_rgb(h, s, v);
+        let hex = rgb_to_hex(nr, ng, nb);
+        target.set_hex(&mut self.preset, hex.clone());
+        if let Some(sv) = build_color_sv_image(h) {
+            if let Some(old) = self.color_sv_image.replace(sv) {
+                let _ = window.drop_image(old);
+            }
+        }
+        self.hex_color_input
+            .update(cx, |inp, cx| inp.set_content(hex, cx));
+        self.request_render(window, cx);
+    }
+
+    pub(crate) fn update_slider_from_x(
+        &mut self,
+        id: SliderId,
+        x: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.slider_bounds.borrow().get(&id).copied() else {
+            return;
+        };
+        let ratio = ((x.as_f32() - bounds.left().as_f32()) / bounds.size.width.as_f32().max(1.0))
+            .clamp(0.0, 1.0);
+        let (min_v, max_v) = id.range();
+        let next = id.quantize(min_v + ratio * (max_v - min_v));
+        if (id.get(&self.preset) - next).abs() > 0.001 {
+            id.set(&mut self.preset, next);
+            self.request_render(window, cx);
+        }
+    }
+
+    pub(crate) fn handle_external_drop(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut non_images = Vec::new();
+        for p in paths {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if matches!(
+                ext.as_deref(),
+                Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
+            ) {
+                self.custom_backdrop_path = Some(p.clone());
+                self.backdrop = BackdropKind::Custom;
+                self.show_toast(ToastKind::Success, "已切换自定义电影底图", window, cx);
+            } else {
+                non_images.push(p.display().to_string());
+            }
+        }
+        if non_images.is_empty() {
+            return;
+        }
+
+        let cls = classify_dropped_paths(non_images);
+        if !cls.subtitle_files.is_empty() {
+            let is_pair = cls.subtitle_files.len() == 2;
+            let pair = if is_pair {
+                Some((cls.subtitle_files[0].clone(), cls.subtitle_files[1].clone()))
+            } else {
+                None
+            };
+            self.add_subtitle_paths(cls.subtitle_files, window, cx);
+            if let Some(p) = pair {
+                self.merge_suggestion = Some(p);
+                cx.notify();
+            }
+        }
+        if let Some(folder) = cls.folders.into_iter().next() {
+            self.start_folder_scan(PathBuf::from(folder), window, cx);
+        }
+        if !cls.mkv_files.is_empty() {
+            self.show_toast(
+                ToastKind::Info,
+                format!(
+                    "已检测到 {} 个 MKV 文件（抽取弹窗将在 Phase 3 接入）",
+                    cls.mkv_files.len()
+                ),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn add_subtitle_paths(
+        &mut self,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match open_subtitle_files(paths, &self.app_state) {
+            Ok(res) => {
+                if let Some(first) = res.added.first() {
+                    self.active_file_id = first.id.clone();
+                    self.active_event_id = first.events.first().map(|e| e.id).unwrap_or(1);
+                }
+                let added_cnt = res.added.len();
+                for f in res.added {
+                    self.files.push(f);
+                }
+                if !res.errors.is_empty() {
+                    self.show_toast(
+                        ToastKind::Error,
+                        format!("部分文件解析失败：{}", res.errors[0]),
+                        window,
+                        cx,
+                    );
+                } else if added_cnt > 0 {
+                    self.show_toast(
+                        ToastKind::Success,
+                        format!("已添加 {added_cnt} 份字幕"),
+                        window,
+                        cx,
+                    );
+                }
+                self.request_render(window, cx);
+            }
+            Err(err) => {
+                self.show_toast(ToastKind::Error, format!("打开失败：{err}"), window, cx);
+            }
+        }
+    }
+
+    fn start_folder_scan(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cancel_flag) = self.app_state.scan_cancel.try_begin() else {
+            self.show_toast(ToastKind::Info, "已有文件夹扫描正在进行中", window, cx);
+            return;
+        };
+        self.scanning = true;
+        self.scan_progress = Some(ScanProgress::default());
+        cx.notify();
+
+        let slot = Arc::clone(&self.app_state.scan_cancel);
+        let root_for_task = root.clone();
+        let task = cx.background_executor().spawn(async move {
+            let scan = scan_subtitle_files_with_options(
+                &root_for_task,
+                ScanOptions { include_mkv: true },
+                Some(&cancel_flag),
+                |_| {},
+            );
+            slot.finish();
+            (root_for_task, scan)
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Some(target) = dialog_task.await else {
-                return;
-            };
-            let _ = cx.update(|_window, app| {
-                let Some(entity) = this.upgrade() else {
-                    return;
-                };
+            let (base_dir, scan) = task.await;
+            let _ = cx.update(|window, app| {
+                let Some(entity) = this.upgrade() else { return };
                 entity.update(app, |view, cx| {
-                    let opts = ConvertOptions {
-                        mode: TransformMode::Normal,
-                        selected_styles: Some(view.selected_styles.clone()),
-                        ..ConvertOptions::default()
-                    };
-                    let res = convert_document(&view.doc, &view.active_preset, &opts);
-                    let mut protected = HashSet::new();
-                    if let Some(src) = src_path {
-                        protected.insert(src);
+                    view.scanning = false;
+                    view.scan_progress = None;
+                    let mut added_cnt = 0usize;
+                    if let Ok(mut ws) = view.app_state.workspace.lock() {
+                        for p in scan.files {
+                            if let Some(summary) =
+                                ws.enqueue_lazy_disk_file(p, Some(base_dir.clone()))
+                            {
+                                view.files.push(summary);
+                                added_cnt += 1;
+                            }
+                        }
                     }
-                    match atomic_write_non_overwriting(&target, res.ass_text.as_bytes(), &protected)
-                    {
-                        Ok(written) => {
-                            let name = written
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| written.display().to_string());
-                            view.status_note = format!(
-                                "已导出 {name}（转换 {} 句）",
-                                res.stats.transformed_events
-                            );
-                            view.last_error = None;
-                        }
-                        Err(err) => {
-                            view.last_error = Some(format!("导出失败: {err}"));
-                        }
+                    let mkv_cnt = scan.mkv_files.len();
+                    if scan.cancelled {
+                        view.show_toast(
+                            ToastKind::Info,
+                            format!("扫描已取消，已入队 {added_cnt} 份字幕"),
+                            window,
+                            cx,
+                        );
+                    } else if mkv_cnt > 0 {
+                        view.show_toast(
+                            ToastKind::Success,
+                            format!("已入队 {added_cnt} 份字幕（另发现 {mkv_cnt} 个 MKV）"),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        view.show_toast(
+                            ToastKind::Success,
+                            format!("扫描完成，已入队 {added_cnt} 份字幕（懒加载）"),
+                            window,
+                            cx,
+                        );
                     }
                     cx.notify();
                 });
@@ -509,296 +1560,260 @@ impl TwinSubPocView {
         .detach();
     }
 
-    fn select_preset(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(preset) = self.presets.get(idx) {
-            self.active_preset_idx = idx;
-            self.active_preset = preset.clone();
-            self.status_note = format!("预设: {}", preset.name);
-            self.request_render(window, cx);
-        }
+    pub(crate) fn open_files_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async move {
+            rfd::FileDialog::new()
+                .set_title("打开字幕文件")
+                .add_filter("字幕与 MKV", &["ass", "ssa", "srt", "vtt", "mkv"])
+                .pick_files()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(paths) = task.await else { return };
+            let _ = cx.update(|window, app| {
+                let Some(entity) = this.upgrade() else { return };
+                entity.update(app, |view, cx| {
+                    view.handle_external_drop(&paths, window, cx);
+                });
+            });
+        })
+        .detach();
     }
 
-    fn step_event(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialogue_event_ids.is_empty() {
-            return;
-        }
-        let len = self.dialogue_event_ids.len() as isize;
-        let next = (self.current_event_idx as isize + delta).clamp(0, len - 1) as usize;
-        if next != self.current_event_idx {
-            self.current_event_idx = next;
-            self.request_render(window, cx);
-        }
+    pub(crate) fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async move {
+            rfd::FileDialog::new()
+                .set_title("选择字幕文件夹")
+                .pick_folder()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(dir) = task.await else { return };
+            let _ = cx.update(|window, app| {
+                let Some(entity) = this.upgrade() else { return };
+                entity.update(app, |view, cx| {
+                    view.start_folder_scan(dir, window, cx);
+                });
+            });
+        })
+        .detach();
     }
 
-    fn slider_value(&self, kind: SliderKind) -> f32 {
-        match kind {
-            SliderKind::ZhSize => self.active_preset.chinese.size,
-            SliderKind::OutlineWidth => self.active_preset.chinese.outline_width,
-            SliderKind::MarginBottom => self.active_preset.layout.margin_bottom,
-        }
-    }
-
-    fn update_slider_from_x(
+    pub(crate) fn open_custom_backdrop_dialog(
         &mut self,
-        kind: SliderKind,
-        mouse_x: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(bounds) = self.slider_bounds.borrow()[kind.index()] else {
-            return;
-        };
-        let track_w = bounds.size.width.as_f32().max(1.0);
-        let ratio = ((mouse_x.as_f32() - bounds.left().as_f32()) / track_w).clamp(0.0, 1.0);
-        let (min_v, max_v) = kind.range();
-        let raw = min_v + ratio * (max_v - min_v);
-        match kind {
-            SliderKind::ZhSize => {
-                let v = raw.round().clamp(min_v, max_v);
-                if (self.active_preset.chinese.size - v).abs() > 0.01 {
-                    self.active_preset.chinese.size = v;
-                    self.request_render(window, cx);
-                }
-            }
-            SliderKind::OutlineWidth => {
-                let v = (raw * 10.0).round() / 10.0;
-                if (self.active_preset.chinese.outline_width - v).abs() > 0.01 {
-                    self.active_preset.chinese.outline_width = v;
-                    self.request_render(window, cx);
-                }
-            }
-            SliderKind::MarginBottom => {
-                let v = raw.round().clamp(min_v, max_v);
-                if (self.active_preset.layout.margin_bottom - v).abs() > 0.01 {
-                    self.active_preset.layout.margin_bottom = v;
-                    self.request_render(window, cx);
-                }
-            }
-        }
+        let task = cx.background_executor().spawn(async move {
+            rfd::FileDialog::new()
+                .set_title("选择自定义预览底图")
+                .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp"])
+                .pick_file()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(path) = task.await else { return };
+            let _ = cx.update(|window, app| {
+                let Some(entity) = this.upgrade() else { return };
+                entity.update(app, |view, cx| {
+                    view.custom_backdrop_path = Some(path);
+                    view.backdrop = BackdropKind::Custom;
+                    view.show_toast(ToastKind::Success, "已切换自定义电影底图", window, cx);
+                });
+            });
+        })
+        .detach();
     }
 
-    fn render_slider(
-        &self,
-        kind: SliderKind,
-        label: &'static str,
-        value_text: String,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (min_v, max_v) = kind.range();
-        let ratio = ((self.slider_value(kind) - min_v) / (max_v - min_v)).clamp(0.0, 1.0);
-        let bounds_store = Rc::clone(&self.slider_bounds);
-        let idx = kind.index();
-        let dragging = self.dragging_slider == Some(kind);
+    pub(crate) fn export_single_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file().cloned() else {
+            return;
+        };
+        if file.is_demo {
+            self.show_toast(
+                ToastKind::Info,
+                "演示字幕仅用于预览体验，请先拖入您的真实字幕文件",
+                window,
+                cx,
+            );
+            return;
+        }
+        let stem = PathBuf::from(&file.file_name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "subtitle".to_string());
+        let default_name = format!("{stem}.twinsub.ass");
+        let parent = file
+            .path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).parent())
+            .map(|p| p.to_path_buf());
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .text_xs()
-                    .child(div().text_color(rgb(0xB7C0D1)).child(label))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xE8ECF4))
-                            .child(value_text),
-                    ),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("slider-{idx}")))
-                    .relative()
-                    .w_full()
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            this.dragging_slider = Some(kind);
-                            this.update_slider_from_x(kind, ev.position.x, window, cx);
-                            cx.notify();
-                        }),
-                    )
-                    // Capture exact window-space track bounds during prepaint.
-                    .child(
-                        canvas(
-                            move |bounds, _window, _cx| {
-                                bounds_store.borrow_mut()[idx] = Some(bounds);
-                            },
-                            |_bounds, _, _window, _cx| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(5.))
-                            .rounded_full()
-                            .bg(rgb(0x272E3E))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(ratio))
-                                    .rounded_full()
-                                    .bg(rgb(0x5B9BFF)),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(-4.5))
-                                    .left(relative(ratio))
-                                    .ml(px(-7.))
-                                    .w(px(14.))
-                                    .h(px(14.))
-                                    .rounded_full()
-                                    .bg(if dragging {
-                                        rgb(0x9BC2FF)
-                                    } else {
-                                        rgb(0xE8F0FF)
-                                    })
-                                    .border_1()
-                                    .border_color(rgb(0x3D7AE6)),
-                            ),
-                    ),
-            )
+        let task = cx.background_executor().spawn(async move {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("导出 ASS 字幕")
+                .add_filter("ASS 字幕", &["ass"])
+                .set_file_name(default_name);
+            if let Some(dir) = parent {
+                dlg = dlg.set_directory(dir);
+            }
+            dlg.save_file()
+        });
+
+        self.exporting = true;
+        cx.notify();
+        let file_id = file.id;
+        let preset = self.preset.clone();
+        let app_state = Arc::clone(&self.app_state);
+
+        cx.spawn_in(window, async move |this, cx| {
+            let target = task.await;
+            let _ = cx.update(|window, app| {
+                let Some(entity) = this.upgrade() else { return };
+                entity.update(app, |view, cx| {
+                    view.exporting = false;
+                    let Some(out_path) = target else {
+                        cx.notify();
+                        return;
+                    };
+                    match export_single_ass(
+                        &file_id,
+                        preset,
+                        Some(out_path.display().to_string()),
+                        &app_state,
+                    ) {
+                        Ok(res) => {
+                            view.show_toast(
+                                ToastKind::Success,
+                                format!(
+                                    "已导出（{} 条已美化，{} 条受保护）→ {}",
+                                    res.transformed_events, res.protected_events, res.output_path
+                                ),
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            view.show_toast(
+                                ToastKind::Error,
+                                format!("导出失败：{err}"),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
     }
 }
 
-impl Render for TwinSubPocView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let total_events = self.dialogue_event_ids.len();
-        let current_display_idx = if total_events == 0 {
-            0
-        } else {
-            self.current_event_idx + 1
-        };
-        let current_ev_info = self
-            .current_event_id()
-            .and_then(|id| self.doc.ass.find_event(id))
-            .map(|ev| {
-                (
-                    format!("{} → {}", ev.time.start_str(), ev.time.end_str()),
-                    ev.style_name.clone(),
-                    ev.visible_text(),
-                )
-            });
-
-        let render_ms = self.render_time_us as f64 / 1000.0;
-        let play_res = self.doc.ass.play_res;
-        let format_label = format!("{:?}", self.doc.ass.source_format);
-        let encoding_label = self.doc.ass.encoding_detected.clone();
-        let protected_count = self.doc.protected_event_count();
-        let worker_badge = match (self.worker_pid, self.libass_version) {
-            (Some(pid), Some(ver)) => {
-                let major = (ver >> 28) & 0xF;
-                let minor = (ver >> 20) & 0xFF;
-                let patch = (ver >> 12) & 0xFF;
-                format!("libass {major:x}.{minor:x}.{patch:x} · PID {pid}")
-            }
-            (Some(pid), None) => format!("Worker PID {pid}"),
-            _ => "Worker 启动中...".to_string(),
-        };
-
-        let ime_len = self.text_input.read(cx).content().chars().count();
-        let ime_composing = self.text_input.read(cx).is_composing();
-        let zh_size_val = self.active_preset.chinese.size;
-        let outline_val = self.active_preset.chinese.outline_width;
-        let margin_val = self.active_preset.layout.margin_bottom;
+impl Render for TwinSubApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ThemePalette::for_mode(self.theme);
+        let (box_w, box_h, target_rw, target_rh) = self.current_stage_metrics(window);
+        if self.last_render_size != (0, 0)
+            && ((target_rw as i32 - self.last_render_size.0 as i32).abs() > 8
+                || (target_rh as i32 - self.last_render_size.1 as i32).abs() > 8)
+        {
+            self.request_render(window, cx);
+        }
 
         div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .bg(rgb(0x0D1017))
-            .text_color(rgb(0xE8ECF4))
+            .key_context("TwinSubWorkbench")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &UndoAction, window, cx| {
+                this.perform_undo(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
+                this.perform_redo(window, cx);
+            }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                if let Some(kind) = this.dragging_slider {
-                    this.update_slider_from_x(kind, ev.position.x, window, cx);
+                let Some(drag) = this.dragging.clone() else {
+                    return;
+                };
+                match drag {
+                    DragInteraction::Slider { id, .. } => {
+                        this.update_slider_from_x(id, ev.position.x, window, cx);
+                    }
+                    DragInteraction::MarginBottom {
+                        start_y,
+                        start_margin,
+                        stage_height,
+                        ..
+                    } => {
+                        let scale_y =
+                            this.preset.reference_canvas.height.max(1) as f32 / stage_height.max(1.0);
+                        let delta = (start_y - ev.position.y.as_f32()) * scale_y;
+                        let next = (start_margin + delta).round().clamp(0.0, 300.0);
+                        if (this.preset.layout.margin_bottom - next).abs() > 0.5 {
+                            this.preset.layout.margin_bottom = next;
+                            this.request_render(window, cx);
+                        }
+                    }
+                    DragInteraction::SplitHandle => {
+                        if let Some(bounds) = *this.stage_box_bounds.borrow() {
+                            let pct = ((ev.position.x.as_f32() - bounds.left().as_f32())
+                                / bounds.size.width.as_f32().max(1.0))
+                                * 100.0;
+                            this.split_pct = pct.clamp(4.0, 96.0);
+                            cx.notify();
+                        }
+                    }
+                    DragInteraction::ColorSv { target, .. } => {
+                        this.update_color_sv_from_pos(target, ev.position, window, cx);
+                    }
+                    DragInteraction::ColorHue { target, .. } => {
+                        this.update_color_hue_from_x(target, ev.position.x, window, cx);
+                    }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
-                    if this.dragging_slider.take().is_some() {
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if let Some(drag) = this.dragging.take() {
+                        let maybe_prev = match drag {
+                            DragInteraction::Slider { start_preset, .. }
+                            | DragInteraction::MarginBottom { start_preset, .. }
+                            | DragInteraction::ColorSv { start_preset, .. }
+                            | DragInteraction::ColorHue { start_preset, .. } => Some(start_preset),
+                            DragInteraction::SplitHandle => None,
+                        };
+                        if let Some(prev) = maybe_prev
+                            && prev != this.preset
+                        {
+                            this.undo_stack.push(prev);
+                        }
                         cx.notify();
                     }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
-                    if this.dragging_slider.take().is_some() {
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if let Some(drag) = this.dragging.take() {
+                        let maybe_prev = match drag {
+                            DragInteraction::Slider { start_preset, .. }
+                            | DragInteraction::MarginBottom { start_preset, .. }
+                            | DragInteraction::ColorSv { start_preset, .. }
+                            | DragInteraction::ColorHue { start_preset, .. } => Some(start_preset),
+                            DragInteraction::SplitHandle => None,
+                        };
+                        if let Some(prev) = maybe_prev
+                            && prev != this.preset
+                        {
+                            this.undo_stack.push(prev);
+                        }
                         cx.notify();
                     }
                 }),
             )
-            // Top bar
-            .child(
-                div()
-                    .h(px(40.))
-                    .flex_shrink_0()
-                    .px(px(14.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .bg(rgb(0x131722))
-                    .border_b_1()
-                    .border_color(rgb(0x232938))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .px(px(8.))
-                                    .py(px(2.))
-                                    .rounded_md()
-                                    .bg(rgba(0x5B9BFF26))
-                                    .border_1()
-                                    .border_color(rgba(0x5B9BFF55))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x8BBAFF))
-                                    .child("TwinSub v2 PoC"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xE8ECF4))
-                                    .child("GPUI 0.3.0 原生渲染验证"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .text_xs()
-                            .text_color(rgb(0x909BB0))
-                            .child(worker_badge)
-                            .child(
-                                div()
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded_md()
-                                    .bg(rgb(0x1A2030))
-                                    .text_color(rgb(0xB7C0D1))
-                                    .child(format!("{}×{}", play_res.effective_x, play_res.effective_y)),
-                            ),
-                    ),
-            )
-            // Main 3-column workspace
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(pal.bg_app)
+            .text_color(pal.text_primary)
+            .child(self.render_topbar(&pal, cx))
             .child(
                 div()
                     .flex_1()
@@ -806,474 +1821,118 @@ impl Render for TwinSubPocView {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    // Left panel (~230px)
-                    .child(
-                        div()
-                            .w(px(230.))
-                            .flex_shrink_0()
-                            .h_full()
-                            .p(px(12.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .bg(rgb(0x121620))
-                            .border_r_1()
-                            .border_color(rgb(0x232938))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x8892A6))
-                                            .child("当前字幕"),
-                                    )
-                                    .child(
-                                        div()
-                                            .p(px(10.))
-                                            .rounded_lg()
-                                            .bg(rgb(0x181D2B))
-                                            .border_1()
-                                            .border_color(rgb(0x272F42))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(5.))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(0xEEF2F8))
-                                                    .child(self.file_name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(0x8E99AD))
-                                                    .child(format!(
-                                                        "{format_label} · {encoding_label}"
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(0x8E99AD))
-                                                    .child(format!(
-                                                        "PlayRes: {}×{} · 保护 {protected_count}",
-                                                        play_res.effective_x, play_res.effective_y
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-open")
-                                    .w_full()
-                                    .h(px(34.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .bg(rgb(0x22304C))
-                                    .border_1()
-                                    .border_color(rgb(0x365180))
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xD8E7FF))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x2B3D60)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_subtitle_dialog(window, cx);
-                                    }))
-                                    .child("打开字幕"),
-                            )
-                            // Event navigation
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .text_xs()
-                                            .child(
-                                                div()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0x8892A6))
-                                                    .child("预览台词"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(rgb(0x7DAEFF))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(format!(
-                                                        "{current_display_idx} / {total_events}"
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .id("btn-prev")
-                                                    .flex_1()
-                                                    .h(px(30.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded_md()
-                                                    .bg(rgb(0x1B2130))
-                                                    .border_1()
-                                                    .border_color(rgb(0x2C3448))
-                                                    .text_xs()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(0x252D40)))
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.step_event(-1, window, cx);
-                                                    }))
-                                                    .child("上一句"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("btn-next")
-                                                    .flex_1()
-                                                    .h(px(30.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded_md()
-                                                    .bg(rgb(0x1B2130))
-                                                    .border_1()
-                                                    .border_color(rgb(0x2C3448))
-                                                    .text_xs()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(0x252D40)))
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.step_event(1, window, cx);
-                                                    }))
-                                                    .child("下一句"),
-                                            ),
-                                    )
-                                    .when_some(current_ev_info, |el, (time_str, style_name, text)| {
-                                        el.child(
-                                            div()
-                                                .p(px(9.))
-                                                .rounded_md()
-                                                .bg(rgb(0x171C28))
-                                                .border_1()
-                                                .border_color(rgb(0x252C3D))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x7B869B))
-                                                        .child(format!("{time_str} · {style_name}")),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .line_height(px(17.))
-                                                        .text_color(rgb(0xD5DCE8))
-                                                        .child(text),
-                                                ),
-                                        )
-                                    }),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .line_height(px(16.))
-                                    .text_color(if self.last_error.is_some() {
-                                        rgb(0xFF7B7B)
-                                    } else {
-                                        rgb(0x7C879B)
-                                    })
-                                    .child(
-                                        self.last_error
-                                            .clone()
-                                            .unwrap_or_else(|| self.status_note.clone()),
-                                    ),
-                            ),
-                    )
-                    // Center stage (flex_1)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .bg(rgb(0x0B0E14))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .p(px(18.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .size_full()
-                                            .rounded_lg()
-                                            .overflow_hidden()
-                                            .border_1()
-                                            .border_color(rgb(0x262E40))
-                                            .bg(linear_gradient(
-                                                155.,
-                                                linear_color_stop(rgb(0x0F172A), 0.),
-                                                linear_color_stop(rgb(0x1E1B4B), 1.),
-                                            ))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when_some(
-                                                self.preview_image.clone(),
-                                                |el, image| {
-                                                    el.child(
-                                                        img(image)
-                                                            .size_full()
-                                                            .object_fit(ObjectFit::Contain),
-                                                    )
-                                                },
-                                            )
-                                            .when(self.preview_image.is_none(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .text_sm()
-                                                        .text_color(rgb(0x7B869B))
-                                                        .child("正在渲染首帧 libass 字幕..."),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            // Bottom status strip
-                            .child(
-                                div()
-                                    .h(px(34.))
-                                    .flex_shrink_0()
-                                    .px(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .bg(rgb(0x121620))
-                                    .border_t_1()
-                                    .border_color(rgb(0x232938))
-                                    .text_xs()
-                                    .text_color(rgb(0x98A3B8))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(14.))
-                                            .child(format!("渲染耗时: {render_ms:.2} ms"))
-                                            .child(format!(
-                                                "分辨率: {}×{}",
-                                                self.render_w, self.render_h
-                                            ))
-                                            .child(format!("Micro-ASS: {} B", self.micro_ass_bytes)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(if self.missing_fonts.is_empty() {
-                                                rgb(0x6C778C)
-                                            } else {
-                                                rgb(0xF5B942)
-                                            })
-                                            .child(if self.missing_fonts.is_empty() {
-                                                format!("Gen #{}", self.displayed_gen)
-                                            } else {
-                                                format!("缺字: {}", self.missing_fonts.join(", "))
-                                            }),
-                                    ),
-                            ),
-                    )
-                    // Right panel (~300px)
-                    .child(
-                        div()
-                            .w(px(300.))
-                            .flex_shrink_0()
-                            .h_full()
-                            .p(px(12.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .bg(rgb(0x121620))
-                            .border_l_1()
-                            .border_color(rgb(0x232938))
-                            // 8 Presets
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x8892A6))
-                                            .child(format!("内置预设 ({})", self.presets.len())),
-                                    )
-                                    .child(
-                                        div().flex().flex_wrap().gap(px(6.)).children(
-                                            self.presets.iter().enumerate().map(|(i, p)| {
-                                                let active = i == self.active_preset_idx;
-                                                div()
-                                                    .id(SharedString::from(format!("preset-{i}")))
-                                                    .w(px(134.))
-                                                    .h(px(30.))
-                                                    .px(px(8.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .bg(if active {
-                                                        rgb(0x203252)
-                                                    } else {
-                                                        rgb(0x181D2B)
-                                                    })
-                                                    .border_color(if active {
-                                                        rgb(0x5B9BFF)
-                                                    } else {
-                                                        rgb(0x272F42)
-                                                    })
-                                                    .text_xs()
-                                                    .text_color(if active {
-                                                        rgb(0xEAF2FF)
-                                                    } else {
-                                                        rgb(0xBDC6D6)
-                                                    })
-                                                    .truncate()
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.border_color(rgb(0x4E7CD1))
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.select_preset(i, window, cx);
-                                                        },
-                                                    ))
-                                                    .child(p.name.clone())
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            // 3 Sliders
-                            .child(
-                                div()
-                                    .p(px(10.))
-                                    .rounded_lg()
-                                    .bg(rgb(0x171C28))
-                                    .border_1()
-                                    .border_color(rgb(0x252C3D))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.))
-                                    .child(self.render_slider(
-                                        SliderKind::ZhSize,
-                                        "中文字号",
-                                        format!("{zh_size_val:.0} px"),
-                                        cx,
-                                    ))
-                                    .child(self.render_slider(
-                                        SliderKind::OutlineWidth,
-                                        "描边宽度",
-                                        format!("{outline_val:.1} px"),
-                                        cx,
-                                    ))
-                                    .child(self.render_slider(
-                                        SliderKind::MarginBottom,
-                                        "底边距",
-                                        format!("{margin_val:.0} px"),
-                                        cx,
-                                    )),
-                            )
-                            // IME text input
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .text_xs()
-                                            .child(
-                                                div()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0x8892A6))
-                                                    .child("IME 输入测试 (微软拼音)"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(if ime_composing {
-                                                        rgb(0x6BA4FF)
-                                                    } else {
-                                                        rgb(0x707B90)
-                                                    })
-                                                    .child(if ime_composing {
-                                                        format!("组词中 · {ime_len} 字")
-                                                    } else {
-                                                        format!("{ime_len} 字")
-                                                    }),
-                                            ),
-                                    )
-                                    .child(self.text_input.clone()),
-                            )
-                            .child(div().flex_1())
-                            // Export button
-                            .child(
-                                div()
-                                    .id("btn-export")
-                                    .w_full()
-                                    .h(px(38.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .bg(rgb(0x3B7CEB))
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x4E8DF5)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.export_ass_dialog(window, cx);
-                                    }))
-                                    .child("导出 ASS"),
-                            ),
-                    ),
+                    .child(self.render_left_panel(&pal, cx))
+                    .child(self.render_preview_stage(&pal, box_w, box_h, cx))
+                    .child(self.render_right_panel(&pal, cx)),
             )
+            // Quick merge suggestion banner when dropping 2 subtitle files
+            .when(self.merge_suggestion.is_some(), |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(52.))
+                        .right(px(314.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded_lg()
+                        .bg(pal.bg_panel_elevated)
+                        .border_1()
+                        .border_color(pal.accent_border)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_xs()
+                        .text_color(pal.text_primary)
+                        .child("检测到同时拖入 2 份字幕")
+                        .child(
+                            div()
+                                .id("merge-banner-cta")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(pal.accent)
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.merge_suggestion = None;
+                                    this.show_toast(
+                                        ToastKind::Info,
+                                        "双文件合轨向导弹窗将在 Phase 3 接入",
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("合轨"),
+                        )
+                        .child(
+                            div()
+                                .id("merge-banner-dismiss")
+                                .text_color(pal.text_muted)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.merge_suggestion = None;
+                                    cx.notify();
+                                }))
+                                .child("忽略"),
+                        ),
+                )
+            })
+            // Global toast pill
+            .when_some(self.toast.clone(), |el, toast| {
+                let (bg, fg) = match toast.kind {
+                    ToastKind::Error => (gpui::rgba(0x7F1D1DF0), gpui::rgb(0xFEF2F2)),
+                    ToastKind::Success => (gpui::rgba(0x064E3BF0), gpui::rgb(0xECFDF5)),
+                    ToastKind::Info => (gpui::rgba(0x0F172AF0), gpui::rgb(0xF8FAFC)),
+                };
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(50.))
+                        .left(px(250.))
+                        .max_w(px(560.))
+                        .px(px(14.))
+                        .py(px(6.))
+                        .rounded_full()
+                        .bg(bg)
+                        .border_1()
+                        .border_color(gpui::rgba(0xFFFFFF26))
+                        .text_xs()
+                        .text_color(fg)
+                        .child(toast.text),
+                )
+            })
     }
+}
+
+fn bind_workbench_keys(cx: &mut App) {
+    let ctx = Some("TwinSubWorkbench");
+    cx.bind_keys([
+        KeyBinding::new("ctrl-z", UndoAction, ctx),
+        KeyBinding::new("ctrl-y", RedoAction, ctx),
+        KeyBinding::new("ctrl-shift-z", RedoAction, ctx),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-z", UndoAction, ctx),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-z", RedoAction, ctx),
+    ]);
 }
 
 fn main() {
     application().run(|cx: &mut App| {
         bind_text_input_keys(cx);
+        bind_workbench_keys(cx);
         let bounds = Bounds::centered(None, size(px(1140.), px(660.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(960.), px(580.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("TwinSub v2 PoC (GPUI)".into()),
+                    title: Some("TwinSub v2".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| TwinSubPocView::new(window, cx)),
+            |window, cx| cx.new(|cx| TwinSubApp::new(window, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

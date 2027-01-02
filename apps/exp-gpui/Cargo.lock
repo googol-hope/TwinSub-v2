@@ -2872,6 +2872,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
+name = "matroska-demuxer"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a41ce8e48d5c7fa08b41e62ffb728c873b7bbaadfbb9e8386b3821ac08e3159b"
+
+[[package]]
 name = "maybe-rayon"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5132,6 +5138,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "twinsub-app"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "serde",
+ "serde_json",
+ "twinsub-core",
+ "twinsub-mkv",
+ "twinsub-render-client",
+ "uuid",
+]
+
+[[package]]
 name = "twinsub-core"
 version = "0.1.0"
 dependencies = [
@@ -5152,8 +5171,20 @@ dependencies = [
  "image",
  "rfd",
  "smallvec",
+ "twinsub-app",
  "twinsub-core",
+ "twinsub-mkv",
  "twinsub-render-client",
+]
+
+[[package]]
+name = "twinsub-mkv"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "matroska-demuxer",
+ "serde",
+ "thiserror 2.0.32",
 ]
 
 [[package]]

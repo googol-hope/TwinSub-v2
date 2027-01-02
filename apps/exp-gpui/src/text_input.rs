@@ -2,10 +2,11 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
-    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId,
+    InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
+    rgb, rgba, size,
 };
 
 actions!(
@@ -23,8 +24,19 @@ actions!(
         Paste,
         Cut,
         Copy,
+        Submit,
+        Escape,
     ]
 );
+
+#[derive(Clone, Debug)]
+pub enum TextInputEvent {
+    Change(String),
+    Submit(String),
+    Escape,
+}
+
+impl EventEmitter<TextInputEvent> for TextInput {}
 
 pub fn bind_text_input_keys(cx: &mut App) {
     let ctx = Some("TwinSubTextInput");
@@ -37,6 +49,8 @@ pub fn bind_text_input_keys(cx: &mut App) {
         KeyBinding::new("shift-right", SelectRight, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
+        KeyBinding::new("enter", Submit, ctx),
+        KeyBinding::new("escape", Escape, ctx),
         KeyBinding::new("ctrl-a", SelectAll, ctx),
         KeyBinding::new("ctrl-v", Paste, ctx),
         KeyBinding::new("ctrl-c", Copy, ctx),
@@ -62,6 +76,8 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    compact: bool,
+    light: bool,
 }
 
 impl TextInput {
@@ -76,6 +92,8 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            compact: false,
+            light: false,
         }
     }
 
@@ -83,8 +101,31 @@ impl TextInput {
         self.content.as_ref()
     }
 
-    pub fn is_composing(&self) -> bool {
-        self.marked_range.is_some()
+    /// Programmatically replace content without emitting `TextInputEvent::Change`.
+    pub fn set_content(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let next: SharedString = text.into();
+        let len = next.len();
+        self.content = next;
+        self.selected_range = len..len;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    pub fn set_appearance(&mut self, compact: bool, light: bool, cx: &mut Context<Self>) {
+        if self.compact != compact || self.light != light {
+            self.compact = compact;
+            self.light = light;
+            cx.notify();
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -122,6 +163,14 @@ impl TextInput {
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.content.len(), window, cx);
+    }
+
+    fn submit(&mut self, _: &Submit, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(TextInputEvent::Submit(self.content.to_string()));
+    }
+
+    fn escape(&mut self, _: &Escape, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(TextInputEvent::Escape);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -254,7 +303,12 @@ impl TextInput {
         let max = offset.min(self.content.len());
         for (idx, ch) in self.content.char_indices() {
             if idx <= max {
-                out = idx + if idx + ch.len_utf8() <= max { ch.len_utf8() } else { 0 };
+                out = idx
+                    + if idx + ch.len_utf8() <= max {
+                        ch.len_utf8()
+                    } else {
+                        0
+                    };
             } else {
                 break;
             }
@@ -305,8 +359,7 @@ impl TextInput {
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        let mut iter = self.content.char_indices().peekable();
-        while let Some((idx, ch)) = iter.next() {
+        for (idx, ch) in self.content.char_indices() {
             if idx >= offset {
                 return (idx + ch.len_utf8()).min(self.content.len());
             }
@@ -389,6 +442,7 @@ impl EntityInputHandler for TextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
+        let prev = self.content.clone();
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -397,6 +451,9 @@ impl EntityInputHandler for TextInput {
         self.selection_reversed = false;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
+        if self.content != prev {
+            cx.emit(TextInputEvent::Change(self.content.to_string()));
+        }
         cx.notify();
     }
 
@@ -538,10 +595,12 @@ impl Element for TextElement {
         let content = input.content.clone();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
+        let light = input.light;
         let style = window.text_style();
 
+        let placeholder_color = if light { rgb(0x94A3B8) } else { rgb(0x647084) };
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(0x6C7689).into())
+            (input.placeholder.clone(), placeholder_color.into())
         } else {
             (content.clone(), style.color)
         };
@@ -555,6 +614,7 @@ impl Element for TextElement {
             strikethrough: None,
         };
 
+        let accent = if light { rgb(0xD97706) } else { rgb(0xF59E0B) };
         let runs = if !content.is_empty()
             && let Some(marked_range) = input.marked_range.as_ref()
         {
@@ -566,7 +626,7 @@ impl Element for TextElement {
                 TextRun {
                     len: marked_range.end.saturating_sub(marked_range.start),
                     underline: Some(UnderlineStyle {
-                        color: Some(rgb(0x6BA4FF).into()),
+                        color: Some(accent.into()),
                         thickness: px(1.5),
                         wavy: false,
                     }),
@@ -601,9 +661,12 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::new(
                         point(bounds.left() + cursor_pos, bounds.top() + px(1.)),
-                        size(px(1.5), (bounds.bottom() - bounds.top() - px(2.)).max(px(10.))),
+                        size(
+                            px(1.5),
+                            (bounds.bottom() - bounds.top() - px(2.)).max(px(10.)),
+                        ),
                     ),
-                    rgb(0x6BA4FF),
+                    accent,
                 )),
             )
         } else {
@@ -611,15 +674,17 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start.min(content.len())),
+                            bounds.left()
+                                + line.x_for_index(selected_range.start.min(content.len())),
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end.min(content.len())),
+                            bounds.left()
+                                + line.x_for_index(selected_range.end.min(content.len())),
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x4F8EF744),
+                    rgba(0xF59E0B44),
                 )),
                 None,
             )
@@ -681,6 +746,17 @@ impl Focusable for TextInput {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
+        let (bg, border_idle, border_focus, text_color) = if self.light {
+            (rgb(0xEEF2F6), rgb(0xCBD5E1), rgb(0xD97706), rgb(0x0F172A))
+        } else {
+            (rgb(0x0E121B), rgb(0x283042), rgb(0xF59E0B), rgb(0xEEF2F8))
+        };
+        let (h, px_pad, lh) = if self.compact {
+            (px(24.), px(6.), px(16.))
+        } else {
+            (px(28.), px(8.), px(18.))
+        };
+
         div()
             .key_context("TwinSubTextInput")
             .track_focus(&self.focus_handle(cx))
@@ -694,6 +770,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -702,18 +780,18 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .h(px(34.))
-            .px(px(10.))
+            .h(h)
+            .px(px_pad)
             .flex()
             .items_center()
             .overflow_hidden()
             .rounded_md()
-            .bg(rgb(0x10131A))
+            .bg(bg)
             .border_1()
-            .border_color(if focused { rgb(0x5B9BFF) } else { rgb(0x2A3142) })
-            .text_sm()
-            .line_height(px(20.))
-            .text_color(rgb(0xE8ECF4))
+            .border_color(if focused { border_focus } else { border_idle })
+            .text_xs()
+            .line_height(lh)
+            .text_color(text_color)
             .child(TextElement { input: cx.entity() })
     }
 }
