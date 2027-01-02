@@ -8,61 +8,112 @@ on:
 
 jobs:
   build-exp-gpui:
-    name: Windows x64 (GPUI PoC)
-    runs-on: windows-latest
+    name: ${{ matrix.label }} (GPUI PoC)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: exp-gpui-windows-x64
+            label: Windows x64
+            slug: windows-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: exp-gpui-macos-arm64
+            label: macOS arm64
+            slug: macos-arm64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: exp-gpui-linux-x64
+            label: Linux x64
+            slug: linux-x64
+
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Set up MSVC developer environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Cache static libass (Windows MSVC)
+      - name: Install GPUI system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libvulkan-dev
+
+      - name: Cache static libass vendor prefix
         id: cache-libass
         uses: actions/cache@v4
         with:
-          path: vendor/libass/x86_64-pc-windows-msvc
-          key: libass-v4-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-x86_64-pc-windows-msvc
+          path: vendor/libass/${{ matrix.target }}
+          key: libass-v4-0.17.5-hb15.2.0-ft2.15.0-fb1.0.18-png1.6.59-z1.4-${{ matrix.target }}
 
-      - name: Install native build tools (on cache miss)
-        if: steps.cache-libass.outputs.cache-hit != 'true'
+      - name: Install native build tools for libass (on cache miss)
+        if: steps.cache-libass.outputs.cache-hit != 'true' && runner.os == 'Windows'
         run: |
           choco install ninja pkgconfiglite nasm -y
           python -m pip install --upgrade meson
 
+      - name: Install native build tools for libass (on cache miss)
+        if: steps.cache-libass.outputs.cache-hit != 'true' && runner.os == 'macOS'
+        run: |
+          brew install ninja cmake pkg-config nasm
+          python -m pip install --upgrade meson
+
+      - name: Install native build tools for libass (on cache miss)
+        if: steps.cache-libass.outputs.cache-hit != 'true' && runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y ninja-build cmake nasm
+          python -m pip install --upgrade meson
+
       - name: Build static libass (on cache miss)
         if: steps.cache-libass.outputs.cache-hit != 'true'
-        run: python scripts/build-libass.py --target x86_64-pc-windows-msvc
+        run: python scripts/build-libass.py --target ${{ matrix.target }}
+
+      - name: Verify static libass SHA-256 manifest
+        run: python scripts/build-libass.py --target ${{ matrix.target }} --check-only
+
+      - name: Verify license compliance and isolation (Linux)
+        if: runner.os == 'Linux'
+        run: python scripts/verify-licenses.py
 
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: "exp-gpui"
+          prefix-key: "exp-gpui-${{ matrix.target }}"
+          workspaces: |
+            . -> target
+            apps/exp-gpui -> apps/exp-gpui/target
 
       - name: Build isolated render worker
-        run: cargo build --release -p twinsub-render-worker --target x86_64-pc-windows-msvc
+        run: cargo build --release -p twinsub-render-worker --target ${{ matrix.target }}
 
       - name: Build GPUI PoC app
-        run: cargo build --manifest-path apps/exp-gpui/Cargo.toml --release --target x86_64-pc-windows-msvc
+        run: cargo build --manifest-path apps/exp-gpui/Cargo.toml --release --target ${{ matrix.target }}
 
-      - name: Package portable ZIP & report sizes
+      - name: Package portable ZIP & report sizes (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-exp/stage | Out-Null
-          $appExe = "apps/exp-gpui/target/x86_64-pc-windows-msvc/release/twinsub-exp-gpui.exe"
-          $workerExe = "target/x86_64-pc-windows-msvc/release/twinsub-render-worker.exe"
+          $appExe = "apps/exp-gpui/target/${{ matrix.target }}/release/twinsub-exp-gpui.exe"
+          $workerExe = "target/${{ matrix.target }}/release/twinsub-render-worker.exe"
           Copy-Item $appExe dist-exp/stage/TwinSub-v2-exp-gpui.exe
           Copy-Item $workerExe dist-exp/stage/twinsub-render-worker.exe
           Copy-Item LICENSE dist-exp/stage/
           Copy-Item docs/THIRD-PARTY-NOTICES.md dist-exp/stage/
           Copy-Item -Recurse LICENSES dist-exp/stage/LICENSES
 
-          $zipPath = "dist-exp/TwinSub-v2-exp-gpui-windows-x64-portable.zip"
+          $zipPath = "dist-exp/TwinSub-v2-exp-gpui-${{ matrix.slug }}-portable.zip"
           Compress-Archive -Force -Path dist-exp/stage/* -DestinationPath $zipPath
 
           foreach ($item in @(
@@ -75,7 +126,43 @@ jobs:
             Write-Host ("{0}: {1} MB ({2} bytes)" -f $item.Label, $mb, $bytes)
           }
 
+      - name: Package portable tarball, report sizes & dynamic deps (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-exp/stage
+          app_bin="apps/exp-gpui/target/${{ matrix.target }}/release/twinsub-exp-gpui"
+          worker_bin="target/${{ matrix.target }}/release/twinsub-render-worker"
+          cp "$app_bin" dist-exp/stage/TwinSub-v2-exp-gpui
+          cp "$worker_bin" dist-exp/stage/twinsub-render-worker
+          chmod +x dist-exp/stage/TwinSub-v2-exp-gpui dist-exp/stage/twinsub-render-worker
+          cp LICENSE docs/THIRD-PARTY-NOTICES.md dist-exp/stage/
+          cp -r LICENSES dist-exp/stage/LICENSES
+
+          archive="dist-exp/TwinSub-v2-exp-gpui-${{ matrix.slug }}-portable.tar.gz"
+          tar -czf "$archive" -C dist-exp/stage .
+
+          python3 - <<'PY'
+          from pathlib import Path
+          items = [
+              ("TwinSub-v2-exp-gpui", Path("dist-exp/stage/TwinSub-v2-exp-gpui")),
+              ("twinsub-render-worker", Path("dist-exp/stage/twinsub-render-worker")),
+              ("Portable tarball", Path("dist-exp/TwinSub-v2-exp-gpui-${{ matrix.slug }}-portable.tar.gz")),
+          ]
+          for label, p in items:
+              b = p.stat().st_size
+              print(f"{label}: {b / (1024 * 1024):.2f} MB ({b} bytes)")
+          PY
+
+          echo "--- Dynamic library dependencies ---"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            otool -L dist-exp/stage/TwinSub-v2-exp-gpui
+          else
+            ldd dist-exp/stage/TwinSub-v2-exp-gpui
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
-          name: exp-gpui-windows-x64
-          path: dist-exp/TwinSub-v2-exp-gpui-windows-x64-portable.zip
+          name: ${{ matrix.artifact }}
+          path: dist-exp/TwinSub-v2-exp-gpui-*

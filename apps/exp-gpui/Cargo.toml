@@ -8,7 +8,7 @@ license = "MIT"
 
 [dependencies]
 gpui = "0.3.0"
-gpui_platform = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 rfd = "0.18"
 image = { version = "0.25", default-features = false }
 smallvec = "1"

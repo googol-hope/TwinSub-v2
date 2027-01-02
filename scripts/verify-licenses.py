@@ -28,6 +28,7 @@ ISOLATED_MANIFESTS = [
     ROOT / "crates" / "twinsub-render-client" / "Cargo.toml",
     ROOT / "crates" / "twinsub-cli" / "Cargo.toml",
     ROOT / "apps" / "desktop" / "src-tauri" / "Cargo.toml",
+    ROOT / "apps" / "exp-gpui" / "Cargo.toml",
 ]
 
 FORBIDDEN_NATIVE_DEPS = [
