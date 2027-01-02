@@ -402,6 +402,7 @@ impl TwinSubApp {
                                 this.open_files_dialog(window, cx);
                             }))
                             .child("拖入字幕 / 文件夹 / MKV"),
+                                    ),
                             ),
                     )
                     .child(render_v_scrollbar(
