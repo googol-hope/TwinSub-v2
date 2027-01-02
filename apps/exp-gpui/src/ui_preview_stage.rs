@@ -624,6 +624,9 @@ impl TwinSubApp {
                                         .bg(rgba(0x0F172AE8))
                                         .border_1()
                                         .border_color(rgba(0x38BDF866))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .text_xs()
                                         .text_color(rgb(0xBAE6FD))
                                         .child(notice),
@@ -867,6 +870,8 @@ impl TwinSubApp {
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.review_filter = fk;
+                                                    this.review_scroll
+                                                        .set_offset(point(px(0.), px(0.)));
                                                     cx.notify();
                                                 }))
                                                 .child(label)
@@ -888,8 +893,9 @@ impl TwinSubApp {
                                                 .text_color(text_sec)
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(hover_bg).text_color(text_pri))
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.review_open = false;
+                                                    window.focus(&this.focus_handle, cx);
                                                     cx.notify();
                                                 }))
                                                 .child("×"),

@@ -75,6 +75,7 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    scroll_x: Pixels,
     is_selecting: bool,
     compact: bool,
     light: bool,
@@ -91,6 +92,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
             is_selecting: false,
             compact: false,
             light: false,
@@ -109,6 +111,7 @@ impl TextInput {
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_x = px(0.);
         cx.notify();
     }
 
@@ -224,6 +227,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.stop_propagation();
         self.is_selecting = true;
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
@@ -280,7 +284,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -509,11 +513,11 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.left() + last_layout.x_for_index(range.start) - self.scroll_x,
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.left() + last_layout.x_for_index(range.end) - self.scroll_x,
                 bounds.bottom(),
             ),
         ))
@@ -542,7 +546,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.scroll_x);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -555,6 +559,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_x: Pixels,
 }
 
 impl Element for TextElement {
@@ -655,12 +660,22 @@ impl Element for TextElement {
             line.x_for_index(cursor.min(content.len()))
         };
 
+        let avail_w = (bounds.size.width - px(4.)).max(px(1.));
+        let max_scroll_x = (line.width() - avail_w).max(px(0.));
+        let mut scroll_x = input.scroll_x;
+        if cursor_pos < scroll_x {
+            scroll_x = cursor_pos;
+        } else if cursor_pos > scroll_x + avail_w {
+            scroll_x = cursor_pos - avail_w;
+        }
+        scroll_x = scroll_x.clamp(px(0.), max_scroll_x);
+
         let (selection, cursor_quad) = if selected_range.is_empty() || content.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top() + px(1.)),
+                        point(bounds.left() + cursor_pos - scroll_x, bounds.top() + px(1.)),
                         size(
                             px(1.5),
                             (bounds.bottom() - bounds.top() - px(2.)).max(px(10.)),
@@ -675,12 +690,14 @@ impl Element for TextElement {
                     Bounds::from_corners(
                         point(
                             bounds.left()
-                                + line.x_for_index(selected_range.start.min(content.len())),
+                                + line.x_for_index(selected_range.start.min(content.len()))
+                                - scroll_x,
                             bounds.top(),
                         ),
                         point(
                             bounds.left()
-                                + line.x_for_index(selected_range.end.min(content.len())),
+                                + line.x_for_index(selected_range.end.min(content.len()))
+                                - scroll_x,
                             bounds.bottom(),
                         ),
                     ),
@@ -694,6 +711,7 @@ impl Element for TextElement {
             line: Some(line),
             cursor: cursor_quad,
             selection,
+            scroll_x,
         }
     }
 
@@ -717,8 +735,9 @@ impl Element for TextElement {
             window.paint_quad(selection);
         }
         let line = prepaint.line.take().unwrap();
+        let scroll_x = prepaint.scroll_x;
         let _ = line.paint(
-            bounds.origin,
+            point(bounds.origin.x - scroll_x, bounds.origin.y),
             window.line_height(),
             TextAlign::Left,
             None,
@@ -733,6 +752,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_x = scroll_x;
         });
     }
 }

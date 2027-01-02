@@ -390,10 +390,10 @@ impl TwinSubApp {
                                     .bg(if active { elev_bg } else { input_bg })
                                     .text_color(if active { accent } else { text_sec })
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.inspector_tab = t;
                                         this.font_picker_open = false;
-                                        this.active_color_picker = None;
+                                        this.close_color_picker(window);
                                         this.editing_slider = None;
                                         cx.notify();
                                     }))
@@ -828,12 +828,14 @@ impl TwinSubApp {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.font_picker_open = !this.font_picker_open;
                         if this.font_picker_open {
-                            this.active_color_picker = None;
+                            this.close_color_picker(window);
                             this.font_scroll.set_offset(point(px(0.), px(0.)));
                             this.font_search_input.update(cx, |inp, cx| {
                                 inp.focus(window, cx);
                             });
                             this.schedule_next_frame_notify(window, cx);
+                        } else {
+                            window.focus(&this.focus_handle, cx);
                         }
                         cx.notify();
                     }))
@@ -856,6 +858,14 @@ impl TwinSubApp {
             .when(open, |el| {
                 let cjk_cnt = cjk_fonts.len();
                 let latin_cnt = latin_fonts.len();
+                let visible_top = (-self.font_scroll.offset().y.as_f32()).max(0.0);
+                let visible_bottom = visible_top + 210.0;
+                let cjk_rows_start = if cjk_cnt > 0 { 22.0 } else { 0.0 };
+                let latin_rows_start = if cjk_cnt > 0 {
+                    22.0 + (cjk_cnt as f32) * 28.0 + 22.0
+                } else {
+                    22.0
+                };
                 let dragging_font_sb = matches!(
                     self.dragging,
                     Some(DragInteraction::Scrollbar {
@@ -911,6 +921,9 @@ impl TwinSubApp {
                                                         let active = f == cur;
                                                         let f_pick = f.clone();
                                                         let f_sample = f.clone();
+                                                        let row_y = cjk_rows_start + (i as f32) * 28.0;
+                                                        let in_view = row_y + 28.0 >= visible_top - 120.0
+                                                            && row_y <= visible_bottom + 120.0;
                                                         div()
                                                             .id(SharedString::from(format!("f-cjk-{i}")))
                                                             .flex_shrink_0()
@@ -938,7 +951,7 @@ impl TwinSubApp {
                                                             .child(
                                                                 div()
                                                                     .flex_shrink_0()
-                                                                    .font_family(f_sample)
+                                                                    .when(in_view, move |el| el.font_family(f_sample))
                                                                     .text_xs()
                                                                     .text_color(text_muted)
                                                                     .child("你好"),
@@ -961,6 +974,9 @@ impl TwinSubApp {
                                                         let active = f == cur;
                                                         let f_pick = f.clone();
                                                         let f_sample = f.clone();
+                                                        let row_y = latin_rows_start + (i as f32) * 28.0;
+                                                        let in_view = row_y + 28.0 >= visible_top - 120.0
+                                                            && row_y <= visible_bottom + 120.0;
                                                         div()
                                                             .id(SharedString::from(format!("f-lat-{i}")))
                                                             .flex_shrink_0()
@@ -988,7 +1004,7 @@ impl TwinSubApp {
                                                             .child(
                                                                 div()
                                                                     .flex_shrink_0()
-                                                                    .font_family(f_sample)
+                                                                    .when(in_view, move |el| el.font_family(f_sample))
                                                                     .text_xs()
                                                                     .text_color(text_muted)
                                                                     .child("Abc"),
@@ -1099,6 +1115,7 @@ impl TwinSubApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
                             this.editing_slider = None;
                             this.dragging = Some(DragInteraction::Slider {
                                 id,
@@ -1252,6 +1269,7 @@ impl TwinSubApp {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
                                         this.dragging = Some(DragInteraction::ColorSv {
                                             target,
                                             start_preset: this.preset.clone(),
@@ -1308,6 +1326,7 @@ impl TwinSubApp {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
                                         this.dragging = Some(DragInteraction::ColorHue {
                                             target,
                                             start_preset: this.preset.clone(),

@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyBinding, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollHandle, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, point, prelude::*, px,
-    size,
+    App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, FocusHandle, KeyBinding,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollHandle,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas, div,
+    point, prelude::*, px, size,
 };
 use gpui_platform::application;
 use twinsub_app::presets_store::{AppPreferences, StoredPresetEntry, encode_share_code};
@@ -240,6 +240,7 @@ impl TwinSubApp {
                 }
                 TextInputEvent::Escape => {
                     this.font_picker_open = false;
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -254,6 +255,7 @@ impl TwinSubApp {
                 }
                 TextInputEvent::Escape => {
                     this.save_preset_open = false;
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -268,6 +270,7 @@ impl TwinSubApp {
                 }
                 TextInputEvent::Escape => {
                     this.import_preset_open = false;
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -295,7 +298,8 @@ impl TwinSubApp {
                         }
                     }
                     TextInputEvent::Escape => {
-                        this.active_color_picker = None;
+                        this.close_color_picker(window);
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }
                 }
@@ -307,9 +311,11 @@ impl TwinSubApp {
             |this, _, ev: &TextInputEvent, window, cx| match ev {
                 TextInputEvent::Submit(_) => {
                     this.commit_numeric_edit(window, cx);
+                    window.focus(&this.focus_handle, cx);
                 }
                 TextInputEvent::Escape => {
                     this.editing_slider = None;
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -850,6 +856,7 @@ impl TwinSubApp {
                 self.preset = saved.preset.clone();
                 self.user_presets = self.app_state.preset_store.list_user_presets();
                 self.save_preset_open = false;
+                window.focus(&self.focus_handle, cx);
                 self.persist_preferences();
                 self.show_toast(
                     ToastKind::Success,
@@ -917,6 +924,7 @@ impl TwinSubApp {
                 self.import_preset_open = false;
                 self.import_preset_input
                     .update(cx, |inp, cx| inp.set_content("", cx));
+                window.focus(&self.focus_handle, cx);
                 self.apply_preset(p, true, window, cx);
                 self.show_toast(ToastKind::Success, msg, window, cx);
             }
@@ -1194,6 +1202,7 @@ impl TwinSubApp {
         self.font_query.clear();
         self.font_search_input
             .update(cx, |inp, cx| inp.set_content("", cx));
+        window.focus(&self.focus_handle, cx);
         self.request_render(window, cx);
     }
 
@@ -1279,6 +1288,13 @@ impl TwinSubApp {
         cx.notify();
     }
 
+    pub(crate) fn close_color_picker(&mut self, window: &mut Window) {
+        self.active_color_picker = None;
+        if let Some(old) = self.color_sv_image.take() {
+            let _ = window.drop_image(old);
+        }
+    }
+
     pub(crate) fn toggle_color_picker(
         &mut self,
         target: ColorTarget,
@@ -1286,10 +1302,7 @@ impl TwinSubApp {
         cx: &mut Context<Self>,
     ) {
         if self.active_color_picker == Some(target) {
-            self.active_color_picker = None;
-            if let Some(old) = self.color_sv_image.take() {
-                let _ = window.drop_image(old);
-            }
+            self.close_color_picker(window);
             cx.notify();
             return;
         }
@@ -1379,6 +1392,7 @@ impl TwinSubApp {
         target.set_hex(&mut self.preset, hex.clone());
         self.hex_color_input
             .update(cx, |inp, cx| inp.set_content(hex, cx));
+        cx.notify();
         self.request_render(window, cx);
     }
 
@@ -1408,6 +1422,7 @@ impl TwinSubApp {
         }
         self.hex_color_input
             .update(cx, |inp, cx| inp.set_content(hex, cx));
+        cx.notify();
         self.request_render(window, cx);
     }
 
@@ -1427,7 +1442,87 @@ impl TwinSubApp {
         let next = id.quantize(min_v + ratio * (max_v - min_v));
         if (id.get(&self.preset) - next).abs() > 0.001 {
             id.set(&mut self.preset, next);
+            cx.notify();
             self.request_render(window, cx);
+        }
+    }
+
+    fn handle_drag_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.dragging.clone() else {
+            return;
+        };
+        match drag {
+            DragInteraction::Slider { id, .. } => {
+                self.update_slider_from_x(id, ev.position.x, window, cx);
+            }
+            DragInteraction::MarginBottom {
+                start_y,
+                start_margin,
+                stage_height,
+                ..
+            } => {
+                let scale_y =
+                    self.preset.reference_canvas.height.max(1) as f32 / stage_height.max(1.0);
+                let delta = (start_y - ev.position.y.as_f32()) * scale_y;
+                let next = (start_margin + delta).round().clamp(0.0, 300.0);
+                if (self.preset.layout.margin_bottom - next).abs() > 0.5 {
+                    self.preset.layout.margin_bottom = next;
+                    cx.notify();
+                    self.request_render(window, cx);
+                }
+            }
+            DragInteraction::SplitHandle => {
+                if let Some(bounds) = *self.stage_box_bounds.borrow() {
+                    let pct = ((ev.position.x.as_f32() - bounds.left().as_f32())
+                        / bounds.size.width.as_f32().max(1.0))
+                        * 100.0;
+                    self.split_pct = pct.clamp(4.0, 96.0);
+                    cx.notify();
+                }
+            }
+            DragInteraction::ColorSv { target, .. } => {
+                self.update_color_sv_from_pos(target, ev.position, window, cx);
+            }
+            DragInteraction::ColorHue { target, .. } => {
+                self.update_color_hue_from_x(target, ev.position.x, window, cx);
+            }
+            DragInteraction::Scrollbar {
+                target,
+                start_y,
+                start_offset_y,
+                usable_track_h,
+                max_scroll,
+            } => {
+                let dy = ev.position.y.as_f32() - start_y;
+                let next_y = (start_offset_y - (dy / usable_track_h.max(1.0)) * max_scroll)
+                    .clamp(-max_scroll, 0.0);
+                self.scroll_handle_for(target)
+                    .set_offset(point(px(0.), px(next_y)));
+                cx.notify();
+            }
+        }
+    }
+
+    fn finish_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.dragging.take() {
+            let maybe_prev = match drag {
+                DragInteraction::Slider { start_preset, .. }
+                | DragInteraction::MarginBottom { start_preset, .. }
+                | DragInteraction::ColorSv { start_preset, .. }
+                | DragInteraction::ColorHue { start_preset, .. } => Some(start_preset),
+                DragInteraction::SplitHandle | DragInteraction::Scrollbar { .. } => None,
+            };
+            if let Some(prev) = maybe_prev
+                && prev != self.preset
+            {
+                self.undo_stack.push(prev);
+            }
+            cx.notify();
         }
     }
 
@@ -1791,6 +1886,37 @@ impl Render for TwinSubApp {
             self.request_render(window, cx);
         }
 
+        let scroll_checks: [(ScrollHandle, f32, f32); 5] = [
+            (
+                self.queue_scroll.clone(),
+                self.queue_scroll.max_offset().y.as_f32(),
+                self.queue_scroll.bounds().size.height.as_f32(),
+            ),
+            (
+                self.style_scroll.clone(),
+                self.style_scroll.max_offset().y.as_f32(),
+                self.style_scroll.bounds().size.height.as_f32(),
+            ),
+            (
+                self.right_scroll.clone(),
+                self.right_scroll.max_offset().y.as_f32(),
+                self.right_scroll.bounds().size.height.as_f32(),
+            ),
+            (
+                self.font_scroll.clone(),
+                self.font_scroll.max_offset().y.as_f32(),
+                self.font_scroll.bounds().size.height.as_f32(),
+            ),
+            (
+                self.review_scroll.clone(),
+                self.review_scroll.max_offset().y.as_f32(),
+                self.review_scroll.bounds().size.height.as_f32(),
+            ),
+        ];
+        let weak_for_sync = cx.entity().downgrade();
+        let weak_for_move = cx.entity().downgrade();
+        let weak_for_up = cx.entity().downgrade();
+
         div()
             .key_context("TwinSubWorkbench")
             .track_focus(&self.focus_handle)
@@ -1806,104 +1932,68 @@ impl Render for TwinSubApp {
                 }
                 this.perform_redo(window, cx);
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                let Some(drag) = this.dragging.clone() else {
-                    return;
-                };
-                match drag {
-                    DragInteraction::Slider { id, .. } => {
-                        this.update_slider_from_x(id, ev.position.x, window, cx);
-                    }
-                    DragInteraction::MarginBottom {
-                        start_y,
-                        start_margin,
-                        stage_height,
-                        ..
-                    } => {
-                        let scale_y =
-                            this.preset.reference_canvas.height.max(1) as f32 / stage_height.max(1.0);
-                        let delta = (start_y - ev.position.y.as_f32()) * scale_y;
-                        let next = (start_margin + delta).round().clamp(0.0, 300.0);
-                        if (this.preset.layout.margin_bottom - next).abs() > 0.5 {
-                            this.preset.layout.margin_bottom = next;
-                            this.request_render(window, cx);
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        let needs_sync = scroll_checks.iter().any(|(h, prev_max, prev_vp)| {
+                            let cur_max = h.max_offset().y.as_f32();
+                            let cur_vp = h.bounds().size.height.as_f32();
+                            (cur_max - *prev_max).abs() > 0.5 || (cur_vp - *prev_vp).abs() > 0.5
+                        });
+                        if needs_sync {
+                            let weak = weak_for_sync.clone();
+                            window.on_next_frame(move |_, app| {
+                                if let Some(entity) = weak.upgrade() {
+                                    entity.update(app, |_, cx| cx.notify());
+                                }
+                            });
                         }
-                    }
-                    DragInteraction::SplitHandle => {
-                        if let Some(bounds) = *this.stage_box_bounds.borrow() {
-                            let pct = ((ev.position.x.as_f32() - bounds.left().as_f32())
-                                / bounds.size.width.as_f32().max(1.0))
-                                * 100.0;
-                            this.split_pct = pct.clamp(4.0, 96.0);
-                            cx.notify();
-                        }
-                    }
-                    DragInteraction::ColorSv { target, .. } => {
-                        this.update_color_sv_from_pos(target, ev.position, window, cx);
-                    }
-                    DragInteraction::ColorHue { target, .. } => {
-                        this.update_color_hue_from_x(target, ev.position.x, window, cx);
-                    }
-                    DragInteraction::Scrollbar {
-                        target,
-                        start_y,
-                        start_offset_y,
-                        usable_track_h,
-                        max_scroll,
-                    } => {
-                        let dy = ev.position.y.as_f32() - start_y;
-                        let next_y = (start_offset_y
-                            - (dy / usable_track_h.max(1.0)) * max_scroll)
-                            .clamp(-max_scroll, 0.0);
-                        this.scroll_handle_for(target)
-                            .set_offset(point(px(0.), px(next_y)));
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if let Some(drag) = this.dragging.take() {
-                        let maybe_prev = match drag {
-                            DragInteraction::Slider { start_preset, .. }
-                            | DragInteraction::MarginBottom { start_preset, .. }
-                            | DragInteraction::ColorSv { start_preset, .. }
-                            | DragInteraction::ColorHue { start_preset, .. } => Some(start_preset),
-                            DragInteraction::SplitHandle | DragInteraction::Scrollbar { .. } => {
-                                None
+
+                        // Window-level drag capture listeners run in Capture phase independently
+                        // of `.occlude()` and hitbox hover state, fixing scrollbar/overlay drags.
+                        let weak_move = weak_for_move.clone();
+                        window.on_mouse_event(
+                            move |ev: &MouseMoveEvent, phase, window, cx| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                let Some(entity) = weak_move.upgrade() else {
+                                    return;
+                                };
+                                if entity.read(cx).dragging.is_none() {
+                                    return;
+                                }
+                                if ev.pressed_button != Some(MouseButton::Left) {
+                                    entity.update(cx, |this, cx| this.finish_drag(cx));
+                                } else {
+                                    entity.update(cx, |this, cx| {
+                                        this.handle_drag_move(ev, window, cx)
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            },
+                        );
+
+                        let weak_up = weak_for_up.clone();
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                            if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                                return;
                             }
-                        };
-                        if let Some(prev) = maybe_prev
-                            && prev != this.preset
-                        {
-                            this.undo_stack.push(prev);
-                        }
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if let Some(drag) = this.dragging.take() {
-                        let maybe_prev = match drag {
-                            DragInteraction::Slider { start_preset, .. }
-                            | DragInteraction::MarginBottom { start_preset, .. }
-                            | DragInteraction::ColorSv { start_preset, .. }
-                            | DragInteraction::ColorHue { start_preset, .. } => Some(start_preset),
-                            DragInteraction::SplitHandle | DragInteraction::Scrollbar { .. } => {
-                                None
+                            let Some(entity) = weak_up.upgrade() else {
+                                return;
+                            };
+                            if entity.read(cx).dragging.is_none() {
+                                return;
                             }
-                        };
-                        if let Some(prev) = maybe_prev
-                            && prev != this.preset
-                        {
-                            this.undo_stack.push(prev);
-                        }
-                        cx.notify();
-                    }
-                }),
+                            entity.update(cx, |this, cx| this.finish_drag(cx));
+                            cx.stop_propagation();
+                        });
+                    },
+                )
+                .absolute()
+                .w(px(0.))
+                .h(px(0.)),
             )
             .relative()
             .size_full()
