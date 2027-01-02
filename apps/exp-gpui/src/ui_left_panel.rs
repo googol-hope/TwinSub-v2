@@ -2,8 +2,9 @@ use gpui::{Context, ExternalPaths, FontWeight, SharedString, div, prelude::*, px
 use twinsub_core::TransformMode;
 
 use crate::TwinSubApp;
-use crate::model::ToastKind;
+use crate::model::{DragInteraction, ScrollbarTarget, ToastKind};
 use crate::theme::ThemePalette;
+use crate::ui_scrollbar::render_v_scrollbar;
 
 impl TwinSubApp {
     pub(crate) fn render_left_panel(
@@ -40,6 +41,20 @@ impl TwinSubApp {
         let adv_open = self.advanced_mode_open;
         let scanning = self.scanning;
         let scan_progress = self.scan_progress;
+        let dragging_queue_sb = matches!(
+            self.dragging,
+            Some(DragInteraction::Scrollbar {
+                target: ScrollbarTarget::Queue,
+                ..
+            })
+        );
+        let dragging_style_sb = matches!(
+            self.dragging,
+            Some(DragInteraction::Scrollbar {
+                target: ScrollbarTarget::StyleScope,
+                ..
+            })
+        );
 
         div()
             .id("left-panel-root")
@@ -215,19 +230,29 @@ impl TwinSubApp {
                         ),
                 )
             })
-            // Queue list (scrollable)
+            // Queue list (scrollable with custom draggable scrollbar)
             .child(
                 div()
-                    .id("queue-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.queue_scroll)
-                    .p(px(8.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .children(self.files.iter().map(|file| {
+                    .w_full()
+                    .child(
+                        div()
+                            .id("queue-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.queue_scroll)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .pl(px(8.))
+                                    .pr(px(12.))
+                                    .py(px(8.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .children(self.files.iter().map(|file| {
                         let fid = file.id.clone();
                         let fid_del = file.id.clone();
                         let is_active = file.id == active_id;
@@ -254,6 +279,7 @@ impl TwinSubApp {
 
                         div()
                             .id(SharedString::from(format!("qitem-{}", file.id)))
+                            .flex_shrink_0()
                             .p(px(8.))
                             .rounded_lg()
                             .border_1()
@@ -357,6 +383,7 @@ impl TwinSubApp {
                     .child(
                         div()
                             .id("left-dropzone-cta")
+                            .flex_shrink_0()
                             .mt(px(4.))
                             .py(px(14.))
                             .px(px(8.))
@@ -375,7 +402,15 @@ impl TwinSubApp {
                                 this.open_files_dialog(window, cx);
                             }))
                             .child("拖入字幕 / 文件夹 / MKV"),
-                    ),
+                            ),
+                    )
+                    .child(render_v_scrollbar(
+                        ScrollbarTarget::Queue,
+                        &self.queue_scroll,
+                        dragging_queue_sb,
+                        pal,
+                        cx,
+                    )),
             )
             // Smart Style Scope panel
             .when_some(active_file_snapshot.filter(|f| f.loaded), |el, file| {
@@ -473,24 +508,37 @@ impl TwinSubApp {
                                         .child("清空"),
                                 ),
                         )
-                        .child(
+                        .child({
+                            let scope_h =
+                                ((style_recs.len() as f32) * 26.0 + 4.0).clamp(32.0, 136.0);
                             div()
-                                .id("style-scope-scroll")
-                                .max_h(px(136.))
-                                .overflow_y_scroll()
-                                .track_scroll(&self.style_scroll)
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .children(style_recs.into_iter().enumerate().map(|(i, sr)| {
+                                .relative()
+                                .w_full()
+                                .h(px(scope_h))
+                                .child(
+                                    div()
+                                        .id("style-scope-scroll")
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.style_scroll)
+                                        .occlude()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .pr(px(10.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .children(style_recs.into_iter().enumerate().map(|(i, sr)| {
                                     let checked = selected_styles.iter().any(|s| s == &sr.style_name);
                                     let name_click = sr.style_name.clone();
                                     let excluded_badge = sr.exclude_reason.is_some();
 
                                     div()
                                         .id(SharedString::from(format!("style-rec-{i}")))
+                                        .flex_shrink_0()
+                                        .h(px(24.))
                                         .px(px(6.))
-                                        .py(px(4.))
                                         .rounded(px(5.))
                                         .flex()
                                         .items_center()
@@ -543,8 +591,17 @@ impl TwinSubApp {
                                                     .child("跳过"),
                                             )
                                         })
-                                })),
-                        )
+                                                })),
+                                        ),
+                                )
+                                .child(render_v_scrollbar(
+                                    ScrollbarTarget::StyleScope,
+                                    &self.style_scroll,
+                                    dragging_style_sb,
+                                    pal,
+                                    cx,
+                                ))
+                        })
                         // Collapsible Advanced Conversion Mode
                         .child(
                             div()

@@ -2,13 +2,14 @@ use std::rc::Rc;
 
 use gpui::{
     Context, CursorStyle, ExternalPaths, FontWeight, MouseButton, MouseDownEvent, ObjectFit,
-    SharedString, canvas, checkerboard, div, img, linear_color_stop, linear_gradient, prelude::*,
-    px, rgb, rgba,
+    SharedString, canvas, checkerboard, div, img, linear_color_stop, linear_gradient, point,
+    prelude::*, px, rgb, rgba,
 };
 
 use crate::TwinSubApp;
-use crate::model::{BackdropKind, CompareMode, DragInteraction, ReviewFilter};
+use crate::model::{BackdropKind, CompareMode, DragInteraction, ReviewFilter, ScrollbarTarget};
 use crate::theme::{ThemePalette, pick_fallback_font};
+use crate::ui_scrollbar::render_v_scrollbar;
 
 impl TwinSubApp {
     pub(crate) fn render_preview_stage(
@@ -499,6 +500,7 @@ impl TwinSubApp {
                                         .max_w(px(280.))
                                         .p(px(10.))
                                         .rounded_lg()
+                                        .occlude()
                                         .bg(rgba(0x13161DF0))
                                         .border_1()
                                         .border_color(rgba(0xF59E0B77))
@@ -753,8 +755,17 @@ impl TwinSubApp {
                                     .text_color(if needs_conf_cnt > 0 { warning } else { text_sec })
                                     .cursor_pointer()
                                     .hover(move |s| s.border_color(accent))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.review_open = !this.review_open;
+                                        if this.review_open {
+                                            this.review_filter = if needs_conf_cnt > 0 {
+                                                ReviewFilter::NeedsConfirmation
+                                            } else {
+                                                ReviewFilter::All
+                                            };
+                                            this.review_scroll.set_offset(point(px(0.), px(0.)));
+                                            this.schedule_next_frame_notify(window, cx);
+                                        }
                                         cx.notify();
                                     }))
                                     .child(if needs_conf_cnt > 0 {
@@ -792,6 +803,14 @@ impl TwinSubApp {
                     .cloned()
                     .collect();
 
+                let dragging_review_sb = matches!(
+                    self.dragging,
+                    Some(DragInteraction::Scrollbar {
+                        target: ScrollbarTarget::ReviewRows,
+                        ..
+                    })
+                );
+
                 el.child(
                     div()
                         .id("review-drawer")
@@ -800,6 +819,7 @@ impl TwinSubApp {
                         .right_0()
                         .bottom_0()
                         .h(px(270.))
+                        .occlude()
                         .flex()
                         .flex_col()
                         .bg(panel_bg)
@@ -876,19 +896,30 @@ impl TwinSubApp {
                                         ),
                                 ),
                         )
-                        // Rows
+                        // Rows (scrollable with custom draggable scrollbar)
                         .child(
                             div()
-                                .id("review-rows-scroll")
+                                .relative()
                                 .flex_1()
                                 .min_h_0()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.review_scroll)
-                                .flex()
-                                .flex_col()
-                                .when(filtered.is_empty(), |el| {
+                                .w_full()
+                                .child(
+                                    div()
+                                        .id("review-rows-scroll")
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.review_scroll)
+                                        .occlude()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .pr(px(10.))
+                                                .flex()
+                                                .flex_col()
+                                                .when(filtered.is_empty(), |el| {
                                     el.child(
                                         div()
+                                            .flex_shrink_0()
                                             .py(px(28.))
                                             .flex()
                                             .items_center()
@@ -909,6 +940,7 @@ impl TwinSubApp {
 
                                     div()
                                         .id(SharedString::from(format!("rev-row-{ev_id}")))
+                                        .flex_shrink_0()
                                         .px(px(12.))
                                         .py(px(6.))
                                         .border_b_1()
@@ -1021,6 +1053,15 @@ impl TwinSubApp {
                                                 ),
                                         )
                                 })),
+                                        ),
+                                )
+                                .child(render_v_scrollbar(
+                                    ScrollbarTarget::ReviewRows,
+                                    &self.review_scroll,
+                                    dragging_review_sb,
+                                    pal,
+                                    cx,
+                                )),
                         ),
                 )
             })

@@ -357,6 +357,15 @@ impl ColorTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScrollbarTarget {
+    Queue,
+    StyleScope,
+    RightPanel,
+    FontList,
+    ReviewRows,
+}
+
 #[derive(Clone)]
 pub enum DragInteraction {
     Slider {
@@ -377,6 +386,13 @@ pub enum DragInteraction {
     ColorHue {
         target: ColorTarget,
         start_preset: PresetV2,
+    },
+    Scrollbar {
+        target: ScrollbarTarget,
+        start_y: f32,
+        start_offset_y: f32,
+        usable_track_h: f32,
+        max_scroll: f32,
     },
 }
 

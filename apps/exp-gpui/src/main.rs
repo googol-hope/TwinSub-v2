@@ -7,20 +7,22 @@ mod theme;
 mod ui_left_panel;
 mod ui_preview_stage;
 mod ui_right_panel;
+mod ui_scrollbar;
 mod ui_topbar;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyBinding, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollHandle, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, point, prelude::*, px,
+    size,
 };
 use gpui_platform::application;
 use twinsub_app::presets_store::{AppPreferences, StoredPresetEntry, encode_share_code};
@@ -36,8 +38,8 @@ use twinsub_core::{
 };
 
 use model::{
-    BackdropKind, ColorTarget, CompareMode, DragInteraction, InspectorTab, ReviewFilter, SliderId,
-    ToastKind, ToastMessage, UndoStack, effective_preview_preset,
+    BackdropKind, ColorTarget, CompareMode, DragInteraction, InspectorTab, ReviewFilter,
+    ScrollbarTarget, SliderId, ToastKind, ToastMessage, UndoStack, effective_preview_preset,
 };
 use render_pipeline::{
     NORMAL_MAX_H, NORMAL_MAX_W, build_color_hue_bar_image, build_color_sv_image,
@@ -217,9 +219,11 @@ impl TwinSubApp {
         subs.push(cx.subscribe_in(
             &review_search_input,
             window,
-            |this, _, ev: &TextInputEvent, _, cx| {
+            |this, _, ev: &TextInputEvent, window, cx| {
                 if let TextInputEvent::Change(s) = ev {
                     this.review_query = s.clone();
+                    this.review_scroll.set_offset(point(px(0.), px(0.)));
+                    this.schedule_next_frame_notify(window, cx);
                     cx.notify();
                 }
             },
@@ -227,18 +231,18 @@ impl TwinSubApp {
         subs.push(cx.subscribe_in(
             &font_search_input,
             window,
-            |this, _, ev: &TextInputEvent, _, cx| {
-                match ev {
-                    TextInputEvent::Change(s) => {
-                        this.font_query = s.clone();
-                        cx.notify();
-                    }
-                    TextInputEvent::Escape => {
-                        this.font_picker_open = false;
-                        cx.notify();
-                    }
-                    _ => {}
+            |this, _, ev: &TextInputEvent, window, cx| match ev {
+                TextInputEvent::Change(s) => {
+                    this.font_query = s.clone();
+                    this.font_scroll.set_offset(point(px(0.), px(0.)));
+                    this.schedule_next_frame_notify(window, cx);
+                    cx.notify();
                 }
+                TextInputEvent::Escape => {
+                    this.font_picker_open = false;
+                    cx.notify();
+                }
+                _ => {}
             },
         ));
         subs.push(cx.subscribe_in(
@@ -301,18 +305,8 @@ impl TwinSubApp {
             &numeric_edit_input,
             window,
             |this, _, ev: &TextInputEvent, window, cx| match ev {
-                TextInputEvent::Submit(s) => {
-                    if let Some(id) = this.editing_slider.take() {
-                        if let Ok(val) = s.trim().parse::<f32>() {
-                            let prev = this.preset.clone();
-                            id.set(&mut this.preset, val);
-                            if this.preset != prev {
-                                this.undo_stack.push(prev);
-                                this.request_render(window, cx);
-                            }
-                        }
-                        cx.notify();
-                    }
+                TextInputEvent::Submit(_) => {
+                    this.commit_numeric_edit(window, cx);
                 }
                 TextInputEvent::Escape => {
                     this.editing_slider = None;
@@ -393,8 +387,54 @@ impl TwinSubApp {
             _subscriptions: subs,
         };
 
+        window.focus(&app.focus_handle, cx);
         app.request_render(window, cx);
+        app.schedule_next_frame_notify(window, cx);
         app
+    }
+
+    pub(crate) fn scroll_handle_for(&self, target: ScrollbarTarget) -> &ScrollHandle {
+        match target {
+            ScrollbarTarget::Queue => &self.queue_scroll,
+            ScrollbarTarget::StyleScope => &self.style_scroll,
+            ScrollbarTarget::RightPanel => &self.right_scroll,
+            ScrollbarTarget::FontList => &self.font_scroll,
+            ScrollbarTarget::ReviewRows => &self.review_scroll,
+        }
+    }
+
+    pub(crate) fn schedule_next_frame_notify(&self, window: &Window, cx: &Context<Self>) {
+        let weak = cx.entity().downgrade();
+        window.on_next_frame(move |_, app| {
+            if let Some(entity) = weak.upgrade() {
+                entity.update(app, |_, cx| cx.notify());
+            }
+        });
+    }
+
+    fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.review_search_input.read(cx).is_focused(window)
+            || self.font_search_input.read(cx).is_focused(window)
+            || self.save_preset_input.read(cx).is_focused(window)
+            || self.import_preset_input.read(cx).is_focused(window)
+            || self.hex_color_input.read(cx).is_focused(window)
+            || self.numeric_edit_input.read(cx).is_focused(window)
+    }
+
+    pub(crate) fn commit_numeric_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.editing_slider.take() else {
+            return;
+        };
+        let raw = self.numeric_edit_input.read(cx).content().to_string();
+        if let Ok(val) = raw.trim().parse::<f32>() {
+            let prev = self.preset.clone();
+            id.set(&mut self.preset, val);
+            if self.preset != prev {
+                self.undo_stack.push(prev);
+                self.request_render(window, cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn active_file(&self) -> Option<&FileSummaryDto> {
@@ -803,10 +843,8 @@ impl TwinSubApp {
         }
         let mut p = self.preset.clone();
         p.name = trimmed.to_string();
-        p.id = format!(
-            "user-{}",
-            &self.toast_seq.wrapping_add(1).to_string()
-        );
+        // Leave id empty so PresetStore assigns a unique UUID-based id (user-<uuid8>).
+        p.id = String::new();
         match self.app_state.preset_store.save_user_preset(None, p) {
             Ok(saved) => {
                 self.preset = saved.preset.clone();
@@ -1256,6 +1294,7 @@ impl TwinSubApp {
             return;
         }
         self.font_picker_open = false;
+        self.editing_slider = None;
         self.active_color_picker = Some(target);
         let hex = target.get_hex(&self.preset).to_string();
         let (r, g, b) = parse_hex_rgb(&hex).unwrap_or((255, 255, 255));
@@ -1308,6 +1347,7 @@ impl TwinSubApp {
         cx: &mut Context<Self>,
     ) {
         if target.get_hex(&self.preset) != hex {
+            self.undo_stack.push(self.preset.clone());
             target.set_hex(&mut self.preset, hex);
             self.color_picker_hue = hue;
             if let Some(sv) = build_color_sv_image(hue) {
@@ -1501,16 +1541,50 @@ impl TwinSubApp {
 
         let slot = Arc::clone(&self.app_state.scan_cancel);
         let root_for_task = root.clone();
+        let progress_shared = Arc::new(Mutex::new(ScanProgress::default()));
+        let progress_writer = Arc::clone(&progress_shared);
         let task = cx.background_executor().spawn(async move {
             let scan = scan_subtitle_files_with_options(
                 &root_for_task,
                 ScanOptions { include_mkv: true },
                 Some(&cancel_flag),
-                |_| {},
+                move |p| {
+                    if let Ok(mut guard) = progress_writer.lock() {
+                        *guard = p;
+                    }
+                },
             );
             slot.finish();
             (root_for_task, scan)
         });
+
+        let progress_reader = Arc::clone(&progress_shared);
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let snap = progress_reader.lock().ok().map(|g| *g);
+                let mut keep_going = false;
+                let _ = cx.update(|_, app| {
+                    if let Some(entity) = this.upgrade() {
+                        entity.update(app, |view, cx| {
+                            if view.scanning {
+                                keep_going = true;
+                                if let Some(p) = snap {
+                                    view.scan_progress = Some(p);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.spawn_in(window, async move |this, cx| {
             let (base_dir, scan) = task.await;
@@ -1721,9 +1795,15 @@ impl Render for TwinSubApp {
             .key_context("TwinSubWorkbench")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &UndoAction, window, cx| {
+                if this.any_text_input_focused(window, cx) {
+                    return;
+                }
                 this.perform_undo(window, cx);
             }))
             .on_action(cx.listener(|this, _: &RedoAction, window, cx| {
+                if this.any_text_input_focused(window, cx) {
+                    return;
+                }
                 this.perform_redo(window, cx);
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
@@ -1764,6 +1844,21 @@ impl Render for TwinSubApp {
                     DragInteraction::ColorHue { target, .. } => {
                         this.update_color_hue_from_x(target, ev.position.x, window, cx);
                     }
+                    DragInteraction::Scrollbar {
+                        target,
+                        start_y,
+                        start_offset_y,
+                        usable_track_h,
+                        max_scroll,
+                    } => {
+                        let dy = ev.position.y.as_f32() - start_y;
+                        let next_y = (start_offset_y
+                            - (dy / usable_track_h.max(1.0)) * max_scroll)
+                            .clamp(-max_scroll, 0.0);
+                        this.scroll_handle_for(target)
+                            .set_offset(point(px(0.), px(next_y)));
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(
@@ -1775,7 +1870,9 @@ impl Render for TwinSubApp {
                             | DragInteraction::MarginBottom { start_preset, .. }
                             | DragInteraction::ColorSv { start_preset, .. }
                             | DragInteraction::ColorHue { start_preset, .. } => Some(start_preset),
-                            DragInteraction::SplitHandle => None,
+                            DragInteraction::SplitHandle | DragInteraction::Scrollbar { .. } => {
+                                None
+                            }
                         };
                         if let Some(prev) = maybe_prev
                             && prev != this.preset
@@ -1795,7 +1892,9 @@ impl Render for TwinSubApp {
                             | DragInteraction::MarginBottom { start_preset, .. }
                             | DragInteraction::ColorSv { start_preset, .. }
                             | DragInteraction::ColorHue { start_preset, .. } => Some(start_preset),
-                            DragInteraction::SplitHandle => None,
+                            DragInteraction::SplitHandle | DragInteraction::Scrollbar { .. } => {
+                                None
+                            }
                         };
                         if let Some(prev) = maybe_prev
                             && prev != this.preset

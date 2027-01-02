@@ -1,17 +1,20 @@
 use std::rc::Rc;
 
 use gpui::{
-    Context, FontWeight, MouseButton, MouseDownEvent, ObjectFit, SharedString, canvas, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba,
+    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, ObjectFit, SharedString, canvas,
+    div, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba,
 };
 use twinsub_core::{OutputMode, PresetV2};
 
 use crate::TwinSubApp;
-use crate::model::{ColorTarget, DragInteraction, InspectorTab, SliderId, ToastKind};
+use crate::model::{
+    ColorTarget, DragInteraction, InspectorTab, ScrollbarTarget, SliderId, ToastKind,
+};
 use crate::theme::{
     CINEMA_COLOR_SWATCHES, ThemePalette, hex_to_rgb, hex_with_opacity, is_dark_hex,
     is_likely_cjk_font, parse_hex_rgb, rgb_to_hsv,
 };
+use crate::ui_scrollbar::render_v_scrollbar;
 
 impl TwinSubApp {
     pub(crate) fn render_right_panel(
@@ -67,6 +70,38 @@ impl TwinSubApp {
             ));
         }
 
+        let dragging_right_sb = matches!(
+            self.dragging,
+            Some(DragInteraction::Scrollbar {
+                target: ScrollbarTarget::RightPanel,
+                ..
+            })
+        );
+
+        let mut builtin_rows: Vec<AnyElement> = Vec::new();
+        let mut iter_b = builtin_cards.into_iter();
+        while let Some(first) = iter_b.next() {
+            let mut row = div().w_full().flex().gap(px(6.)).child(first);
+            if let Some(second) = iter_b.next() {
+                row = row.child(second);
+            } else {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            builtin_rows.push(row.into_any_element());
+        }
+
+        let mut user_rows: Vec<AnyElement> = Vec::new();
+        let mut iter_u = user_cards.into_iter();
+        while let Some(first) = iter_u.next() {
+            let mut row = div().w_full().flex().gap(px(6.)).child(first);
+            if let Some(second) = iter_u.next() {
+                row = row.child(second);
+            } else {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            user_rows.push(row.into_any_element());
+        }
+
         div()
             .w(px(300.))
             .flex_shrink_0()
@@ -79,15 +114,25 @@ impl TwinSubApp {
             .border_color(border)
             .child(
                 div()
-                    .id("right-panel-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.right_scroll)
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
+                    .w_full()
+                    .child(
+                        div()
+                            .id("right-panel-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.right_scroll)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .pl(px(12.))
+                                    .pr(px(14.))
+                                    .py(px(12.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.))
                     // Preset gallery header + action buttons
                     .child(
                         div()
@@ -281,8 +326,15 @@ impl TwinSubApp {
                                         ),
                                 )
                             })
-                            // Builtin 8-card gallery (2 columns)
-                            .child(div().flex().flex_wrap().gap(px(6.)).children(builtin_cards))
+                            // Builtin 8-card gallery (responsive 2 columns)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .children(builtin_rows),
+                            )
                             // User presets gallery
                             .when(user_preset_count > 0, |el| {
                                 el.child(
@@ -300,10 +352,11 @@ impl TwinSubApp {
                                         )
                                         .child(
                                             div()
+                                                .w_full()
                                                 .flex()
-                                                .flex_wrap()
+                                                .flex_col()
                                                 .gap(px(6.))
-                                                .children(user_cards),
+                                                .children(user_rows),
                                         ),
                                 )
                             }),
@@ -695,6 +748,15 @@ impl TwinSubApp {
                                 ),
                         )
                     }),
+                            ),
+                    )
+                    .child(render_v_scrollbar(
+                        ScrollbarTarget::RightPanel,
+                        &self.right_scroll,
+                        dragging_right_sb,
+                        pal,
+                        cx,
+                    )),
             )
     }
 
@@ -767,9 +829,11 @@ impl TwinSubApp {
                         this.font_picker_open = !this.font_picker_open;
                         if this.font_picker_open {
                             this.active_color_picker = None;
+                            this.font_scroll.set_offset(point(px(0.), px(0.)));
                             this.font_search_input.update(cx, |inp, cx| {
                                 inp.focus(window, cx);
                             });
+                            this.schedule_next_frame_notify(window, cx);
                         }
                         cx.notify();
                     }))
@@ -792,9 +856,18 @@ impl TwinSubApp {
             .when(open, |el| {
                 let cjk_cnt = cjk_fonts.len();
                 let latin_cnt = latin_fonts.len();
+                let dragging_font_sb = matches!(
+                    self.dragging,
+                    Some(DragInteraction::Scrollbar {
+                        target: ScrollbarTarget::FontList,
+                        ..
+                    })
+                );
                 el.child(
                     div()
+                        .id("font-picker-panel")
                         .rounded_lg()
+                        .occlude()
                         .bg(elev_bg)
                         .border_1()
                         .border_color(pal.border_strong)
@@ -805,103 +878,145 @@ impl TwinSubApp {
                         .child(self.font_search_input.clone())
                         .child(
                             div()
-                                .id("font-list-scroll")
-                                .max_h(px(180.))
-                                .overflow_y_scroll()
-                                .track_scroll(&self.font_scroll)
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .when(cjk_cnt > 0, |el| {
-                                    let cur = current_owned.clone();
-                                    el.child(
-                                        div()
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(text_muted)
-                                            .child(format!("中文字体 ({cjk_cnt})")),
-                                    )
-                                    .children(cjk_fonts.into_iter().enumerate().map(|(i, f)| {
-                                        let active = f == cur;
-                                        let f_pick = f.clone();
-                                        div()
-                                            .id(SharedString::from(format!("f-cjk-{i}")))
-                                            .px(px(6.))
-                                            .py(px(4.))
-                                            .rounded(px(4.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.set_lang_font(is_zh, f_pick.clone(), window, cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(if active { accent } else { text_pri })
-                                                    .child(f),
-                                            )
-                                            .child(div().text_xs().text_color(text_muted).child("你好"))
-                                    }))
-                                })
-                                .when(latin_cnt > 0, |el| {
-                                    let cur = current_owned.clone();
-                                    el.child(
-                                        div()
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(text_muted)
-                                            .child(format!("西文字体 ({latin_cnt})")),
-                                    )
-                                    .children(latin_fonts.into_iter().enumerate().map(|(i, f)| {
-                                        let active = f == cur;
-                                        let f_pick = f.clone();
-                                        div()
-                                            .id(SharedString::from(format!("f-lat-{i}")))
-                                            .px(px(6.))
-                                            .py(px(4.))
-                                            .rounded(px(4.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.set_lang_font(is_zh, f_pick.clone(), window, cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(if active { accent } else { text_pri })
-                                                    .child(f),
-                                            )
-                                            .child(div().text_xs().text_color(text_muted).child("Abc"))
-                                    }))
-                                })
-                                .when(cjk_cnt == 0 && latin_cnt == 0, |el| {
-                                    el.child(
-                                        div()
-                                            .py(px(14.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .text_color(text_muted)
-                                            .child("未找到匹配字体"),
-                                    )
-                                }),
+                                .relative()
+                                .w_full()
+                                .h(px(210.))
+                                .child(
+                                    div()
+                                        .id("font-list-scroll")
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.font_scroll)
+                                        .occlude()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .pr(px(10.))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .when(cjk_cnt > 0, |el| {
+                                                    let cur = current_owned.clone();
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(6.))
+                                                            .py(px(2.))
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(text_muted)
+                                                            .child(format!("中文字体 ({cjk_cnt})")),
+                                                    )
+                                                    .children(cjk_fonts.into_iter().enumerate().map(|(i, f)| {
+                                                        let active = f == cur;
+                                                        let f_pick = f.clone();
+                                                        let f_sample = f.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!("f-cjk-{i}")))
+                                                            .flex_shrink_0()
+                                                            .h(px(26.))
+                                                            .px(px(6.))
+                                                            .rounded(px(4.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(6.))
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(hover_bg))
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.set_lang_font(is_zh, f_pick.clone(), window, cx);
+                                                            }))
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .flex_1()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .text_color(if active { accent } else { text_pri })
+                                                                    .child(f),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .font_family(f_sample)
+                                                                    .text_xs()
+                                                                    .text_color(text_muted)
+                                                                    .child("你好"),
+                                                            )
+                                                    }))
+                                                })
+                                                .when(latin_cnt > 0, |el| {
+                                                    let cur = current_owned.clone();
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(6.))
+                                                            .py(px(2.))
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(text_muted)
+                                                            .child(format!("西文字体 ({latin_cnt})")),
+                                                    )
+                                                    .children(latin_fonts.into_iter().enumerate().map(|(i, f)| {
+                                                        let active = f == cur;
+                                                        let f_pick = f.clone();
+                                                        let f_sample = f.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!("f-lat-{i}")))
+                                                            .flex_shrink_0()
+                                                            .h(px(26.))
+                                                            .px(px(6.))
+                                                            .rounded(px(4.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(6.))
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(hover_bg))
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.set_lang_font(is_zh, f_pick.clone(), window, cx);
+                                                            }))
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .flex_1()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .text_color(if active { accent } else { text_pri })
+                                                                    .child(f),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .font_family(f_sample)
+                                                                    .text_xs()
+                                                                    .text_color(text_muted)
+                                                                    .child("Abc"),
+                                                            )
+                                                    }))
+                                                })
+                                                .when(cjk_cnt == 0 && latin_cnt == 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .py(px(14.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_xs()
+                                                            .text_color(text_muted)
+                                                            .child("未找到匹配字体"),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(render_v_scrollbar(
+                                    ScrollbarTarget::FontList,
+                                    &self.font_scroll,
+                                    dragging_font_sb,
+                                    pal,
+                                    cx,
+                                )),
                         ),
                 )
             })
@@ -940,7 +1055,15 @@ impl TwinSubApp {
                     .justify_between()
                     .child(div().text_xs().text_color(text_sec).child(label))
                     .when(editing, |el| {
-                        el.child(div().w(px(68.)).child(self.numeric_edit_input.clone()))
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("{key}-edit-wrap")))
+                                .w(px(68.))
+                                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                                    this.commit_numeric_edit(window, cx);
+                                }))
+                                .child(self.numeric_edit_input.clone()),
+                        )
                     })
                     .when(!editing, |el| {
                         el.child(
@@ -1294,7 +1417,8 @@ fn render_preset_card(
     div()
         .id(SharedString::from(id.clone()))
         .relative()
-        .w(px(134.))
+        .flex_1()
+        .min_w_0()
         .p(px(7.))
         .rounded_lg()
         .border_1()
