@@ -33,7 +33,39 @@ impl TwinSubApp {
         let active_preset = self.preset.clone();
         let tab = self.inspector_tab;
         let adv_layout = self.advanced_layout_open;
+        let builtin_presets = self.builtin_presets.clone();
         let user_presets = self.user_presets.clone();
+        let user_preset_count = user_presets.len();
+
+        let mut builtin_cards = Vec::with_capacity(builtin_presets.len());
+        for (i, p) in builtin_presets.iter().enumerate() {
+            let selected = p.id == active_preset.id;
+            builtin_cards.push(render_preset_card(
+                format!("bp-{i}"),
+                p,
+                selected,
+                None,
+                pal,
+                p.clone(),
+                cx,
+            ));
+        }
+
+        let mut user_cards = Vec::with_capacity(user_presets.len());
+        for (i, entry) in user_presets.into_iter().enumerate() {
+            let selected = entry.preset.id == active_preset.id
+                && entry.preset.name == active_preset.name;
+            let p_click = entry.preset.clone();
+            user_cards.push(render_preset_card(
+                format!("up-{i}"),
+                &entry.preset,
+                selected,
+                Some(entry.storage_id),
+                pal,
+                p_click,
+                cx,
+            ));
+        }
 
         div()
             .w(px(300.))
@@ -250,25 +282,9 @@ impl TwinSubApp {
                                 )
                             })
                             // Builtin 8-card gallery (2 columns)
-                            .child(
-                                div().flex().flex_wrap().gap(px(6.)).children(
-                                    self.builtin_presets.iter().enumerate().map(|(i, p)| {
-                                        let selected = p.id == active_preset.id;
-                                        let preset_clone = p.clone();
-                                        self.render_preset_card(
-                                            format!("bp-{i}"),
-                                            p,
-                                            selected,
-                                            None,
-                                            pal,
-                                            preset_clone,
-                                            cx,
-                                        )
-                                    }),
-                                ),
-                            )
+                            .child(div().flex().flex_wrap().gap(px(6.)).children(builtin_cards))
                             // User presets gallery
-                            .when(!user_presets.is_empty(), |el| {
+                            .when(user_preset_count > 0, |el| {
                                 el.child(
                                     div()
                                         .pt(px(4.))
@@ -280,26 +296,14 @@ impl TwinSubApp {
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(text_muted)
-                                                .child(format!("我的预设 ({})", user_presets.len())),
+                                                .child(format!("我的预设 ({user_preset_count})")),
                                         )
                                         .child(
-                                            div().flex().flex_wrap().gap(px(6.)).children(
-                                                user_presets.into_iter().enumerate().map(|(i, entry)| {
-                                                    let selected = entry.preset.id == active_preset.id
-                                                        && entry.preset.name == active_preset.name;
-                                                    let p_click = entry.preset.clone();
-                                                    let sid = entry.storage_id.clone();
-                                                    self.render_preset_card(
-                                                        format!("up-{i}"),
-                                                        &entry.preset,
-                                                        selected,
-                                                        Some(sid),
-                                                        pal,
-                                                        p_click,
-                                                        cx,
-                                                    )
-                                                }),
-                                            ),
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(6.))
+                                                .children(user_cards),
                                         ),
                                 )
                             }),
@@ -691,119 +695,6 @@ impl TwinSubApp {
                                 ),
                         )
                     }),
-            )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_preset_card(
-        &self,
-        id: String,
-        preset: &PresetV2,
-        selected: bool,
-        delete_storage_id: Option<String>,
-        pal: &ThemePalette,
-        preset_to_apply: PresetV2,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let box_bg = if preset.layout.background_box.enabled {
-            hex_with_opacity(
-                &preset.layout.background_box.color,
-                preset.layout.background_box.opacity.min(0.82),
-            )
-        } else {
-            rgba(0x00000000)
-        };
-        let zh_color = hex_to_rgb(&preset.chinese.color);
-        let en_color = hex_with_opacity(&preset.english.color, preset.english.opacity);
-
-        let accent = pal.accent;
-        div()
-            .id(SharedString::from(id.clone()))
-            .relative()
-            .w(px(134.))
-            .p(px(7.))
-            .rounded_lg()
-            .border_1()
-            .border_color(if selected {
-                accent
-            } else {
-                rgba(0xFFFFFF1C)
-            })
-            .bg(linear_gradient(
-                155.,
-                linear_color_stop(rgb(0x0F172A), 0.),
-                linear_color_stop(rgb(0x1E293B), 1.),
-            ))
-            .cursor_pointer()
-            .hover(move |s| s.border_color(accent))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.apply_preset(preset_to_apply.clone(), true, window, cx);
-            }))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .when_some(delete_storage_id, |el, sid| {
-                el.child(
-                    div()
-                        .id(SharedString::from(format!("del-{id}")))
-                        .absolute()
-                        .top(px(3.))
-                        .right(px(4.))
-                        .px(px(4.))
-                        .rounded(px(3.))
-                        .bg(rgba(0x00000099))
-                        .text_xs()
-                        .text_color(rgb(0xCBD5E1))
-                        .hover(|s| s.text_color(rgb(0xF87171)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.delete_user_preset(&sid, window, cx);
-                        }))
-                        .child("×"),
-                )
-            })
-            .child(
-                div()
-                    .h(px(38.))
-                    .rounded(px(5.))
-                    .bg(box_bg)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if preset.chinese.bold {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .when(preset.chinese.italic, |el| el.italic())
-                            .text_color(zh_color)
-                            .child("电影之夜"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if preset.english.bold {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .when(preset.english.italic, |el| el.italic())
-                            .text_color(en_color)
-                            .child("Cinema"),
-                    ),
-            )
-            .child(
-                div()
-                    .truncate()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xE2E8F0))
-                    .child(preset.name.clone()),
             )
     }
 
@@ -1371,4 +1262,121 @@ impl TwinSubApp {
             // Opacity slider
             .child(self.render_slider_row(target.opacity_slider(), "不透明度", pal, cx))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_preset_card(
+    id: String,
+    preset: &PresetV2,
+    selected: bool,
+    delete_storage_id: Option<String>,
+    pal: &ThemePalette,
+    preset_to_apply: PresetV2,
+    cx: &mut Context<TwinSubApp>,
+) -> impl IntoElement + use<> {
+    let box_bg = if preset.layout.background_box.enabled {
+        hex_with_opacity(
+            &preset.layout.background_box.color,
+            preset.layout.background_box.opacity.min(0.82),
+        )
+    } else {
+        rgba(0x00000000)
+    };
+    let zh_color = hex_to_rgb(&preset.chinese.color);
+    let en_color = hex_with_opacity(&preset.english.color, preset.english.opacity);
+    let accent = pal.accent;
+    let preset_name = preset.name.clone();
+    let zh_bold = preset.chinese.bold;
+    let zh_italic = preset.chinese.italic;
+    let en_bold = preset.english.bold;
+    let en_italic = preset.english.italic;
+
+    div()
+        .id(SharedString::from(id.clone()))
+        .relative()
+        .w(px(134.))
+        .p(px(7.))
+        .rounded_lg()
+        .border_1()
+        .border_color(if selected {
+            accent
+        } else {
+            rgba(0xFFFFFF1C)
+        })
+        .bg(linear_gradient(
+            155.,
+            linear_color_stop(rgb(0x0F172A), 0.),
+            linear_color_stop(rgb(0x1E293B), 1.),
+        ))
+        .cursor_pointer()
+        .hover(move |s| s.border_color(accent))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.apply_preset(preset_to_apply.clone(), true, window, cx);
+        }))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .when_some(delete_storage_id, |el, sid| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("del-{id}")))
+                    .absolute()
+                    .top(px(3.))
+                    .right(px(4.))
+                    .px(px(4.))
+                    .rounded(px(3.))
+                    .bg(rgba(0x00000099))
+                    .text_xs()
+                    .text_color(rgb(0xCBD5E1))
+                    .hover(|s| s.text_color(rgb(0xF87171)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.delete_user_preset(&sid, window, cx);
+                    }))
+                    .child("×"),
+            )
+        })
+        .child(
+            div()
+                .h(px(38.))
+                .rounded(px(5.))
+                .bg(box_bg)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if zh_bold {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .when(zh_italic, |el| el.italic())
+                        .text_color(zh_color)
+                        .child("电影之夜"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if en_bold {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .when(en_italic, |el| el.italic())
+                        .text_color(en_color)
+                        .child("Cinema"),
+                ),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0xE2E8F0))
+                .child(preset_name),
+        )
 }
