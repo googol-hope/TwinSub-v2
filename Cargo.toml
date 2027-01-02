@@ -5,6 +5,7 @@ members = [
     "crates/twinsub-mkv",
     "crates/twinsub-render-client",
     "crates/twinsub-render-worker",
+    "crates/twinsub-app",
     "crates/twinsub-cli",
 ]
 exclude = [

@@ -26,6 +26,7 @@ ISOLATED_MANIFESTS = [
     ROOT / "crates" / "twinsub-core" / "Cargo.toml",
     ROOT / "crates" / "twinsub-mkv" / "Cargo.toml",
     ROOT / "crates" / "twinsub-render-client" / "Cargo.toml",
+    ROOT / "crates" / "twinsub-app" / "Cargo.toml",
     ROOT / "crates" / "twinsub-cli" / "Cargo.toml",
     ROOT / "apps" / "desktop" / "src-tauri" / "Cargo.toml",
     ROOT / "apps" / "exp-gpui" / "Cargo.toml",

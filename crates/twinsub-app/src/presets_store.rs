@@ -68,7 +68,6 @@ impl PresetStore {
         Self { root_dir: base }
     }
 
-    #[cfg(test)]
     pub fn from_root(root_dir: impl Into<PathBuf>) -> Self {
         Self {
             root_dir: root_dir.into(),
@@ -191,7 +190,6 @@ impl PresetStore {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
     }
@@ -219,8 +217,16 @@ fn base64url_encode(input: &[u8]) -> String {
     let mut i = 0;
     while i < input.len() {
         let b0 = input[i] as u32;
-        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let b1 = if i + 1 < input.len() {
+            input[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < input.len() {
+            input[i + 2] as u32
+        } else {
+            0
+        };
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(B64_TABLE[((n >> 18) & 63) as usize] as char);
         out.push(B64_TABLE[((n >> 12) & 63) as usize] as char);

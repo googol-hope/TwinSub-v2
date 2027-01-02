@@ -1,0 +1,17 @@
+[package]
+name = "twinsub-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+rayon = { workspace = true }
+twinsub-core = { workspace = true }
+twinsub-mkv = { workspace = true }
+twinsub-render-client = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

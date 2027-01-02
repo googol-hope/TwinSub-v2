@@ -14,6 +14,7 @@ use twinsub_core::{
 };
 use twinsub_render_client::{Rect, RenderWorkerSupervisor, SystemFontIndex, unpremultiply_rgba_pixel};
 
+use crate::batch_export::{BatchJobItem, BatchJobPayload};
 use crate::presets_store::PresetStore;
 
 pub const DEFAULT_MAX_CACHED_DISK_DOCS: usize = 8;
@@ -477,6 +478,14 @@ impl WorkspaceState {
         }
     }
 
+    pub fn find_file(&self, file_id: &str) -> Option<&LoadedSubtitleEntry> {
+        self.files.iter().find(|f| f.id == file_id)
+    }
+
+    pub fn find_file_mut(&mut self, file_id: &str) -> Option<&mut LoadedSubtitleEntry> {
+        self.files.iter_mut().find(|f| f.id == file_id)
+    }
+
     pub fn cached_disk_doc_count(&self) -> usize {
         self.files
             .iter()
@@ -549,6 +558,108 @@ impl WorkspaceState {
         Ok(&self.files[idx])
     }
 
+    pub fn reload_file_encoding(
+        &mut self,
+        file_id: &str,
+        encoding: Option<String>,
+    ) -> Result<FileSummaryDto, String> {
+        let entry = self
+            .find_file_mut(file_id)
+            .ok_or_else(|| "File not found".to_string())?;
+        let Some(path) = entry.disk_path().map(|p| p.to_path_buf()) else {
+            return Err("Demo or virtual file cannot be reloaded from disk".to_string());
+        };
+        let doc = parse_subtitle_file(&path, encoding.as_deref()).map_err(|e| e.to_string())?;
+        entry.selected_styles = doc.recommended_style_names();
+        entry.scope_customized = false;
+        entry.excluded_events.clear();
+        entry.order_overrides.clear();
+        entry.encoding_override = encoding;
+        entry.source_format_hint = doc.ass.source_format;
+        entry.load_error = None;
+        entry.doc = Some(doc);
+        Ok(entry.to_summary())
+    }
+
+    pub fn remove_file(&mut self, file_id: &str) {
+        self.files.retain(|f| f.id != file_id);
+    }
+
+    pub fn update_file_scope(
+        &mut self,
+        file_id: &str,
+        selected_styles: Vec<String>,
+        excluded_events: Vec<usize>,
+        order_overrides: HashMap<usize, bool>,
+        mode: TransformMode,
+    ) -> Result<(), String> {
+        let entry = self
+            .find_file_mut(file_id)
+            .ok_or_else(|| "File not found".to_string())?;
+        entry.selected_styles = selected_styles;
+        entry.scope_customized = true;
+        entry.excluded_events = excluded_events.into_iter().collect();
+        entry.order_overrides = order_overrides;
+        entry.mode = mode;
+        Ok(())
+    }
+
+    /// Collect exportable batch items (excluding Demo entries) along with protected source paths
+    /// and the number of excluded demo entries.
+    pub fn collect_batch_items(&self) -> (Vec<BatchJobItem>, HashSet<PathBuf>, usize) {
+        let mut items = Vec::new();
+        let mut protected_sources = HashSet::new();
+        let mut excluded_demo_count = 0usize;
+
+        for entry in &self.files {
+            match &entry.source {
+                QueueSource::Demo => {
+                    excluded_demo_count += 1;
+                }
+                QueueSource::DiskFile { path, base_dir, .. } => {
+                    protected_sources.insert(path.clone());
+                    items.push(BatchJobItem {
+                        file_id: entry.id.clone(),
+                        file_name: entry.file_name.clone(),
+                        payload: BatchJobPayload::Disk {
+                            path: path.clone(),
+                            base_dir: base_dir.clone(),
+                            encoding_override: entry.encoding_override.clone(),
+                        },
+                        scope_customized: entry.scope_customized,
+                        selected_styles: entry.selected_styles.clone(),
+                        excluded_events: entry.excluded_events.clone(),
+                        order_overrides: entry.order_overrides.clone(),
+                        mode: entry.mode,
+                        merge_dual_events: entry.merge_dual_events,
+                    });
+                }
+                QueueSource::MemoryVirtual {
+                    suggested_out_path, ..
+                } => {
+                    if let Some(doc) = entry.doc.clone() {
+                        items.push(BatchJobItem {
+                            file_id: entry.id.clone(),
+                            file_name: entry.file_name.clone(),
+                            payload: BatchJobPayload::Virtual {
+                                doc,
+                                suggested_out_path: suggested_out_path.clone(),
+                            },
+                            scope_customized: entry.scope_customized,
+                            selected_styles: entry.selected_styles.clone(),
+                            excluded_events: entry.excluded_events.clone(),
+                            order_overrides: entry.order_overrides.clone(),
+                            mode: entry.mode,
+                            merge_dual_events: entry.merge_dual_events,
+                        });
+                    }
+                }
+            }
+        }
+
+        (items, protected_sources, excluded_demo_count)
+    }
+
     fn evict_lru_disk_docs(&mut self, pinned_id: &str) {
         let cap = self.max_cached_disk_docs.max(1);
         while self.cached_disk_doc_count() > cap {
@@ -576,6 +687,12 @@ impl WorkspaceState {
 pub struct CancellationSlot {
     pub active: AtomicBool,
     pub cancel: Mutex<Arc<AtomicBool>>,
+}
+
+impl Default for CancellationSlot {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CancellationSlot {
@@ -619,6 +736,12 @@ pub struct AppState {
     pub preset_store: PresetStore,
     pub scan_cancel: Arc<CancellationSlot>,
     pub batch_cancel: Arc<CancellationSlot>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AppState {

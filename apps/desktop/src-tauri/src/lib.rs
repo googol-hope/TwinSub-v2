@@ -1,9 +1,6 @@
-mod batch_export;
 mod commands;
-mod presets_store;
-mod state;
 
-use state::AppState;
+use twinsub_app::state::AppState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -46,18 +43,18 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::batch_export::{
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use twinsub_app::batch_export::{
         BatchFileStatus, BatchJobItem, BatchJobPayload, BatchOutputMode, run_batch_export_job,
     };
-    use super::commands::{build_dual_merge_preview, build_reference_inspect_dto};
-    use super::presets_store::{PresetStore, decode_share_code, encode_share_code};
-    use super::state::{
+    use twinsub_app::presets_store::{PresetStore, decode_share_code, encode_share_code};
+    use twinsub_app::services::{build_dual_merge_preview, build_reference_inspect_dto};
+    use twinsub_app::state::{
         DEMO_SUBTITLE_ASS, LoadedSubtitleEntry, PreviewFrameMeta, WorkspaceState,
         pack_binary_dirty_preview_frame, pack_binary_preview_frame,
     };
-    use std::collections::{HashMap, HashSet};
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
     use twinsub_core::{
         MergeRoleHint, TransformMode, builtin_presets, convert_document, extract_from_event,
         extract_from_styles, parse_subtitle_bytes,
@@ -84,8 +81,8 @@ mod tests {
         assert_eq!(roundtrip.id, preset.id);
 
         // Import real v1 FLUX.zh-en.json
-        let flux_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../FLUX.zh-en.json");
+        let flux_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../FLUX.zh-en.json");
         let flux_raw = std::fs::read_to_string(&flux_path).unwrap();
         let (migrated, diags) = store.import_preset_text(&flux_raw).unwrap();
         assert_eq!(migrated.version, 2);
@@ -148,11 +145,13 @@ mod tests {
         assert!(doc.protected_event_count() >= 1);
         assert!(doc.needs_confirmation_count() >= 1);
 
-        let entry = LoadedSubtitleEntry::from_document("demo".into(), None, true, doc.clone(), None);
+        let entry =
+            LoadedSubtitleEntry::from_document("demo".into(), None, true, doc.clone(), None);
         assert!(entry.is_demo());
 
         let preset = builtin_presets().into_iter().next().unwrap();
-        let out_gui = convert_document(entry.doc.as_ref().unwrap(), &preset, &entry.to_convert_options());
+        let out_gui =
+            convert_document(entry.doc.as_ref().unwrap(), &preset, &entry.to_convert_options());
         let out_cli = convert_document(&doc, &preset, &twinsub_core::ConvertOptions::default());
         assert_eq!(out_gui.ass_text, out_cli.ass_text);
     }
@@ -166,8 +165,14 @@ mod tests {
         let mut ids = Vec::new();
         for i in 0..8 {
             let p = dir.path().join(format!("ep{i:02}.srt"));
-            std::fs::write(&p, format!("1\n00:00:01,000 --> 00:00:03,000\n第{i}集\nEpisode {i}\n")).unwrap();
-            let summary = ws.enqueue_lazy_disk_file(p, Some(dir.path().to_path_buf())).unwrap();
+            std::fs::write(
+                &p,
+                format!("1\n00:00:01,000 --> 00:00:03,000\n第{i}集\nEpisode {i}\n"),
+            )
+            .unwrap();
+            let summary = ws
+                .enqueue_lazy_disk_file(p, Some(dir.path().to_path_buf()))
+                .unwrap();
             assert!(!summary.loaded);
             ids.push(summary.id);
         }
@@ -200,18 +205,21 @@ mod tests {
         assert_eq!(ex_st.preset.version, 2);
 
         let zh_doc = parse_subtitle_bytes(
-            "1\n00:00:01,000 --> 00:00:03,000\n你好世界\n\n2\n00:00:05,000 --> 00:00:09,000\n跨两句\n".as_bytes(),
+            "1\n00:00:01,000 --> 00:00:03,000\n你好世界\n\n2\n00:00:05,000 --> 00:00:09,000\n跨两句\n"
+                .as_bytes(),
             None,
             None,
         )
         .unwrap();
         let en_doc = parse_subtitle_bytes(
-            "1\n00:00:01,050 --> 00:00:03,050\nHello world\n\n2\n00:00:05,000 --> 00:00:07,000\nFirst\n\n3\n00:00:07,100 --> 00:00:09,000\nSecond\n\n4\n00:00:12,000 --> 00:00:14,000\nOrphan\n".as_bytes(),
+            "1\n00:00:01,050 --> 00:00:03,050\nHello world\n\n2\n00:00:05,000 --> 00:00:07,000\nFirst\n\n3\n00:00:07,100 --> 00:00:09,000\nSecond\n\n4\n00:00:12,000 --> 00:00:14,000\nOrphan\n"
+                .as_bytes(),
             None,
             None,
         )
         .unwrap();
-        let (preview, _) = build_dual_merge_preview("en.srt", "zh.srt", &en_doc, &zh_doc, MergeRoleHint::Auto);
+        let (preview, _) =
+            build_dual_merge_preview("en.srt", "zh.srt", &en_doc, &zh_doc, MergeRoleHint::Auto);
         assert_eq!(preview.zh_source_label, "zh.srt");
         assert_eq!(preview.en_source_label, "en.srt");
         assert_eq!(preview.paired_count, 1);
@@ -230,7 +238,11 @@ mod tests {
         let mut protected = HashSet::new();
         for i in 0..6 {
             let p = dir.path().join(format!("ep{i:02}.srt"));
-            std::fs::write(&p, format!("1\n00:00:01,000 --> 00:00:03,000\n第{i}集字幕\nLine {i}\n")).unwrap();
+            std::fs::write(
+                &p,
+                format!("1\n00:00:01,000 --> 00:00:03,000\n第{i}集字幕\nLine {i}\n"),
+            )
+            .unwrap();
             protected.insert(p.clone());
             items.push(BatchJobItem {
                 file_id: format!("id-{i}"),
@@ -266,7 +278,10 @@ mod tests {
         assert_eq!(report.failed, 0);
         assert_eq!(report.cancelled, 0);
         for item in &report.items {
-            assert!(matches!(item.status, BatchFileStatus::Ok | BatchFileStatus::Warning));
+            assert!(matches!(
+                item.status,
+                BatchFileStatus::Ok | BatchFileStatus::Warning
+            ));
             let out_p = item.output_path.as_ref().unwrap();
             assert!(std::path::Path::new(out_p).exists());
         }

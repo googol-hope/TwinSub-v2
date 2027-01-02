@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -281,10 +281,8 @@ where
                             output_mode_override: None,
                         };
                         let res = convert_document(&doc, &preset, &opts);
-                        // Combine file parse diagnostics and conversion diagnostics lightly.
                         let mut diags = doc.diagnostics.clone();
                         diags.extend(res.diagnostics);
-                        // Drop parsed AST immediately before disk I/O completes / next file runs.
                         drop(doc);
 
                         let write_res = atomic_write_non_overwriting(
@@ -296,9 +294,7 @@ where
 
                         match write_res {
                             Ok(written) => {
-                                let has_warn = diags
-                                    .iter()
-                                    .any(|d| d.severity != Severity::Info);
+                                let has_warn = diags.iter().any(|d| d.severity != Severity::Info);
                                 if has_warn {
                                     with_warnings.fetch_add(1, Ordering::Relaxed);
                                 } else {
